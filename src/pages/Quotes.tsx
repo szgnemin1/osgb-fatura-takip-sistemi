@@ -301,6 +301,17 @@ const Quotes = () => {
 
   const handleConfirmSendQuote = async () => {
     if (!sendModalFirm) return;
+
+    const cleanPhoneDigits = sendPhone.replace(/\D/g, '');
+    if ((sendChannel === 'whatsapp' || sendChannel === 'both') && cleanPhoneDigits.length < 10) {
+      setSendFeedback({ type: 'error', text: 'Lütfen geçerli bir WhatsApp telefon numarası girin (en az 10 hane).' });
+      return;
+    }
+    if ((sendChannel === 'email' || sendChannel === 'both') && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sendEmail.trim())) {
+      setSendFeedback({ type: 'error', text: 'Lütfen geçerli bir e-posta adresi girin.' });
+      return;
+    }
+
     setIsSendingQuote(true);
     setSendFeedback(null);
     try {
