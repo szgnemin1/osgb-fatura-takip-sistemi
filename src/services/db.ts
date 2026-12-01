@@ -162,7 +162,7 @@ export const db = {
     return await persistData();
   },
 
-  getFirms: (): Firm[] => getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []).sort((a, b) => a.name.localeCompare(b.name)),
+  getFirms: (): Firm[] => (getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []) || []).sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''), 'tr')),
   saveFirms: (firms: Firm[]) => setStorage(STORAGE_KEYS.FIRMS, firms),
   
   addFirm: (firm: Omit<Firm, 'id'>) => {

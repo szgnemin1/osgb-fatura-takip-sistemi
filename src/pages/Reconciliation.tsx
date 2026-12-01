@@ -132,30 +132,36 @@ export const Reconciliation: React.FC = () => {
   const [isSavingBulkContacts, setIsSavingBulkContacts] = useState(false);
 
   const openBulkContactModal = () => {
-    const allFirms = db.getFirms();
-    const sorted = [...allFirms].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'tr'));
-    setBulkContactRows(
-      sorted.map(f => ({
-        firmId: f.id,
-        firmName: f.name || '',
-        phone: f.phone || '',
-        email: f.email || '',
-        originalPhone: f.phone || '',
-        originalEmail: f.email || ''
-      }))
-    );
-    setBulkContactSearch('');
-    setBulkContactOnlyMissing(false);
-    setShowBulkContactModal(true);
+    try {
+      const allFirms = db.getFirms() || [];
+      const sorted = [...allFirms].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''), 'tr'));
+      setBulkContactRows(
+        sorted.map(f => ({
+          firmId: String(f?.id || ''),
+          firmName: String(f?.name || 'İsimsiz Firma'),
+          phone: f?.phone != null ? String(f.phone) : '',
+          email: f?.email != null ? String(f.email) : '',
+          originalPhone: f?.phone != null ? String(f.phone) : '',
+          originalEmail: f?.email != null ? String(f.email) : ''
+        })).filter(r => r.firmId)
+      );
+      setBulkContactSearch('');
+      setBulkContactOnlyMissing(false);
+      setShowBulkContactModal(true);
+    } catch (err: any) {
+      console.error('Toplu telefon modalı açılırken hata:', err);
+      setErrorMsg('Firma listesi yüklenemedi: ' + (err?.message || 'Bilinmeyen hata'));
+    }
   };
 
   const handleBulkContactFieldChange = (firmId: string, field: 'phone' | 'email', value: string) => {
-    setBulkContactRows(prev => prev.map(row => row.firmId === firmId ? { ...row, [field]: value } : row));
+    setBulkContactRows(prev => prev.map(row => row.firmId === firmId ? { ...row, [field]: String(value ?? '') } : row));
   };
 
   const handleSaveBulkContacts = async () => {
     const changed = bulkContactRows.filter(
-      r => r.phone.trim() !== r.originalPhone.trim() || r.email.trim() !== r.originalEmail.trim()
+      r => String(r.phone || '').trim() !== String(r.originalPhone || '').trim() ||
+           String(r.email || '').trim() !== String(r.originalEmail || '').trim()
     );
     if (changed.length === 0) {
       setShowBulkContactModal(false);
@@ -165,7 +171,11 @@ export const Reconciliation: React.FC = () => {
     setErrorMsg('');
     try {
       const res = await db.bulkUpdateReconciliationContacts(
-        changed.map(c => ({ firmId: c.firmId, phone: c.phone.trim(), email: c.email.trim() }))
+        changed.map(c => ({
+          firmId: c.firmId,
+          phone: String(c.phone || '').trim(),
+          email: String(c.email || '').trim()
+        }))
       );
       await db.initData();
       await loadData();
@@ -3274,29 +3284,34 @@ export const Reconciliation: React.FC = () => {
 
       {/* TOPLU FİRMA TELEFON & E-POSTA GİRİŞ MODALI */}
       {showBulkContactModal && (() => {
-        const q = bulkContactSearch.toLowerCase().trim();
-        const filteredRows = bulkContactRows.filter(r => {
-          if (bulkContactOnlyMissing && r.phone.trim().length >= 10) return false;
+        const q = String(bulkContactSearch || '').toLowerCase().trim();
+        const safeRows = Array.isArray(bulkContactRows) ? bulkContactRows : [];
+        const filteredRows = safeRows.filter(r => {
+          const p = String(r.phone || '').trim();
+          const e = String(r.email || '').toLowerCase();
+          const n = String(r.firmName || '').toLowerCase();
+          if (bulkContactOnlyMissing && p.length >= 10) return false;
           if (!q) return true;
-          return r.firmName.toLowerCase().includes(q) || r.phone.includes(q) || r.email.toLowerCase().includes(q);
+          return n.includes(q) || p.includes(q) || e.includes(q);
         });
-        const changedCount = bulkContactRows.filter(
-          r => r.phone.trim() !== r.originalPhone.trim() || r.email.trim() !== r.originalEmail.trim()
+        const changedCount = safeRows.filter(
+          r => String(r.phone || '').trim() !== String(r.originalPhone || '').trim() ||
+               String(r.email || '').trim() !== String(r.originalEmail || '').trim()
         ).length;
-        const missingPhoneCount = bulkContactRows.filter(r => r.phone.trim().length < 10).length;
+        const missingPhoneCount = safeRows.filter(r => String(r.phone || '').trim().length < 10).length;
 
         return (
           <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
-            <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-4xl h-[85vh] flex flex-col overflow-hidden">
               {/* Başlık */}
-              <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/70">
+              <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/70 shrink-0">
                 <div>
                   <h3 className="text-base font-bold text-white flex items-center gap-2">
                     <Phone className="w-5 h-5 text-indigo-400" />
                     <span>Firma Telefon & E-Posta Bilgilerini Gir</span>
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Toplam <strong className="text-white">{bulkContactRows.length}</strong> firma • Telefonu eksik: <strong className="text-amber-400">{missingPhoneCount}</strong> • Değişiklik: <strong className="text-emerald-400">{changedCount}</strong>
+                    Toplam <strong className="text-white">{safeRows.length}</strong> firma • Telefonu eksik: <strong className="text-amber-400">{missingPhoneCount}</strong> • Değişiklik: <strong className="text-emerald-400">{changedCount}</strong>
                   </p>
                 </div>
                 <button
@@ -3309,7 +3324,7 @@ export const Reconciliation: React.FC = () => {
               </div>
 
               {/* Arama ve Filtre */}
-              <div className="p-3 border-b border-slate-800 bg-slate-900 flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
+              <div className="p-3 border-b border-slate-800 bg-slate-900 flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center shrink-0">
                 <div className="relative flex-1">
                   <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -3326,7 +3341,7 @@ export const Reconciliation: React.FC = () => {
                     onClick={() => setBulkContactOnlyMissing(false)}
                     className={`px-3 py-2 rounded-xl text-xs font-bold transition-colors ${!bulkContactOnlyMissing ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'}`}
                   >
-                    Tümü ({bulkContactRows.length})
+                    Tümü ({safeRows.length})
                   </button>
                   <button
                     type="button"
@@ -3339,8 +3354,8 @@ export const Reconciliation: React.FC = () => {
               </div>
 
               {/* Liste */}
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-800/70">
-                <div className="grid grid-cols-12 gap-2 px-4 py-2 bg-slate-950/60 text-[10px] font-bold uppercase text-slate-400 sticky top-0 z-10 border-b border-slate-800">
+              <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-800/70">
+                <div className="grid grid-cols-12 gap-2 px-4 py-2 bg-slate-950/80 text-[10px] font-bold uppercase text-slate-400 sticky top-0 z-10 border-b border-slate-800">
                   <div className="col-span-5">Firma Adı</div>
                   <div className="col-span-3">Telefon (WhatsApp)</div>
                   <div className="col-span-4">E-Posta Adresi</div>
@@ -3351,7 +3366,10 @@ export const Reconciliation: React.FC = () => {
                   </div>
                 ) : (
                   filteredRows.map((row) => {
-                    const isDirty = row.phone.trim() !== row.originalPhone.trim() || row.email.trim() !== row.originalEmail.trim();
+                    const rowPhone = String(row.phone || '');
+                    const rowEmail = String(row.email || '');
+                    const isDirty = rowPhone.trim() !== String(row.originalPhone || '').trim() ||
+                                    rowEmail.trim() !== String(row.originalEmail || '').trim();
                     return (
                       <div
                         key={row.firmId}
@@ -3364,18 +3382,18 @@ export const Reconciliation: React.FC = () => {
                         <div className="col-span-3">
                           <input
                             type="tel"
-                            value={row.phone}
+                            value={rowPhone}
                             onChange={e => handleBulkContactFieldChange(row.firmId, 'phone', e.target.value)}
                             placeholder="05XX XXX XX XX"
                             className={`w-full bg-slate-950 border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono placeholder-slate-600 focus:border-indigo-500 outline-none ${
-                              row.phone.trim().length >= 10 ? 'border-slate-700' : 'border-amber-500/40'
+                              rowPhone.trim().length >= 10 ? 'border-slate-700' : 'border-amber-500/40'
                             }`}
                           />
                         </div>
                         <div className="col-span-4">
                           <input
                             type="email"
-                            value={row.email}
+                            value={rowEmail}
                             onChange={e => handleBulkContactFieldChange(row.firmId, 'email', e.target.value)}
                             placeholder="muhasebe@firma.com"
                             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-600 focus:border-indigo-500 outline-none"
@@ -3388,7 +3406,7 @@ export const Reconciliation: React.FC = () => {
               </div>
 
               {/* Alt Çubuk */}
-              <div className="p-3.5 px-4 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between gap-3">
+              <div className="p-3.5 px-4 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between gap-3 shrink-0">
                 <span className="text-xs text-slate-400">
                   {changedCount > 0 ? (
                     <span className="text-emerald-400 font-semibold">{changedCount} firmada değişiklik yapıldı.</span>
