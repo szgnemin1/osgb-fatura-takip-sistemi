@@ -279,6 +279,36 @@ export interface WhatsAppStatus {
   name?: string;
 }
 
+export interface WhatsAppInboxMessage {
+  id: string;
+  firm_id?: string | null;
+  firm_name?: string | null;
+  phone: string;
+  clean_phone: string;
+  direction: 'INCOMING' | 'OUTGOING';
+  message_type: 'TEXT' | 'DOCUMENT' | 'IMAGE' | 'RECONCILIATION' | 'INVOICE' | 'REMINDER' | 'OTP';
+  content: string;
+  media_url?: string | null;
+  media_name?: string | null;
+  system: string;
+  timestamp: string;
+  is_read: number;
+  metadata?: any;
+}
+
+export interface WhatsAppInboxThread {
+  clean_phone: string;
+  phone: string;
+  firm_id?: string | null;
+  firm_name?: string | null;
+  last_content: string;
+  last_direction: 'INCOMING' | 'OUTGOING';
+  last_message_type: string;
+  last_timestamp: string;
+  unread_count: number;
+  total_messages: number;
+}
+
 export interface AutopilotStatus {
   autopilotActive: boolean;
   today: string;

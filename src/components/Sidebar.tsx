@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { NavLink } from 'react-router-dom';
-import { LayoutDashboard, Building2, Calculator, Receipt, FileText, Settings, TrendingDown, LifeBuoy, X, Wallet, LogOut, FileSignature, FileCheck } from 'lucide-react';
+import { LayoutDashboard, Building2, Calculator, Receipt, FileText, Settings, TrendingDown, LifeBuoy, X, Wallet, LogOut, FileSignature, FileCheck, MessageSquare } from 'lucide-react';
 import { db } from '../services/db';
 
 interface SidebarProps {
@@ -11,6 +11,7 @@ interface SidebarProps {
 
 const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
   const [currentUser, setCurrentUser] = useState(() => db.getCurrentUser());
+  const [unreadCount, setUnreadCount] = useState<number>(0);
 
   useEffect(() => {
     const handleUserUpdate = (e: any) => {
@@ -21,7 +22,19 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
       }
     };
     window.addEventListener('auth_user_updated', handleUserUpdate);
-    return () => window.removeEventListener('auth_user_updated', handleUserUpdate);
+
+    const checkUnread = () => {
+      db.getWhatsAppUnreadCount().then(r => setUnreadCount(r.unreadCount)).catch(() => {});
+    };
+    checkUnread();
+    const interval = setInterval(checkUnread, 8000);
+    window.addEventListener('wa_unread_updated', checkUnread);
+
+    return () => {
+      window.removeEventListener('auth_user_updated', handleUserUpdate);
+      window.removeEventListener('wa_unread_updated', checkUnread);
+      clearInterval(interval);
+    };
   }, []);
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `flex items-center gap-3 px-3 py-2.5 rounded-lg transition-colors text-sm ${
@@ -103,6 +116,22 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
           <NavLink to="/mutabakat" className={navClass} onClick={() => window.innerWidth < 768 && onClose()}>
             <FileCheck className="w-5 h-5" />
             <span>Cari Mutabakat</span>
+          </NavLink>
+          <NavLink to="/whatsapp-inbox" className={navClass} onClick={() => window.innerWidth < 768 && onClose()}>
+            <div className="relative flex items-center">
+              <MessageSquare className="w-5 h-5" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1.5 -right-2 w-4 h-4 bg-emerald-500 text-white text-[10px] font-bold rounded-full flex items-center justify-center animate-pulse shadow-md shadow-emerald-500/50">
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
+            </div>
+            <span className="flex-1">Gelen Mesajlar</span>
+            {unreadCount > 0 && (
+              <span className="bg-emerald-500/20 text-emerald-400 text-xs px-2 py-0.5 rounded-full font-bold border border-emerald-500/30">
+                {unreadCount}
+              </span>
+            )}
           </NavLink>
           <NavLink to="/quotes" className={navClass} onClick={() => window.innerWidth < 768 && onClose()}>
             <FileSignature className="w-5 h-5" />

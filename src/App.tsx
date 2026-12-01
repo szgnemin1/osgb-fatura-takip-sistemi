@@ -13,6 +13,7 @@ import Reconciliation from './pages/Reconciliation';
 import Expenses from './pages/Expenses'; // Yeni Sayfa
 import Quotes from './pages/Quotes';
 import CuttingPortal from './pages/CuttingPortal';
+import WhatsAppInbox from './pages/WhatsAppInbox';
 import { db } from './services/db';
 import { Loader2, Menu, RefreshCw, AlertCircle, LifeBuoy } from 'lucide-react';
 import io from 'socket.io-client';
@@ -210,6 +211,7 @@ const App = () => {
                 <Route path="/settings" element={<Settings />} />
                 <Route path="/debt-tracking" element={<DebtTracking />} />
                 <Route path="/mutabakat" element={<Reconciliation />} />
+                <Route path="/whatsapp-inbox" element={<WhatsAppInbox />} />
                 <Route path="/support" element={<Navigate to="/" replace />} />
                 <Route path="/quotes" element={<Quotes />} />
                 <Route path="/kesim" element={<CuttingPortal />} />

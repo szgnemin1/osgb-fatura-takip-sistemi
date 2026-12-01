@@ -525,6 +525,30 @@ async function createDatabaseBackup() {
     );`);
     await db.run('CREATE INDEX IF NOT EXISTS idx_rec_auto_trigger ON reconciliation_automation_logs(trigger_key);');
 
+    // WhatsApp Mesajları ve Müşteri Yanıt Takip Tablosu (Inbox)
+    await db.run(`CREATE TABLE IF NOT EXISTS whatsapp_messages (
+        id TEXT PRIMARY KEY,
+        firm_id TEXT,
+        firm_name TEXT,
+        phone TEXT NOT NULL,
+        clean_phone TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        message_type TEXT NOT NULL DEFAULT 'TEXT',
+        content TEXT,
+        media_url TEXT,
+        media_name TEXT,
+        system TEXT NOT NULL DEFAULT 'fatura',
+        timestamp TEXT NOT NULL,
+        is_read INTEGER DEFAULT 0,
+        metadata TEXT
+    );`);
+    await db.run('CREATE INDEX IF NOT EXISTS idx_wa_msg_clean_phone ON whatsapp_messages(clean_phone);');
+    await db.run('CREATE INDEX IF NOT EXISTS idx_wa_msg_firm_id ON whatsapp_messages(firm_id);');
+    await db.run('CREATE INDEX IF NOT EXISTS idx_wa_msg_direction ON whatsapp_messages(direction);');
+    await db.run('CREATE INDEX IF NOT EXISTS idx_wa_msg_is_read ON whatsapp_messages(is_read);');
+    await db.run('CREATE INDEX IF NOT EXISTS idx_wa_msg_timestamp ON whatsapp_messages(timestamp);');
+    await db.run('CREATE INDEX IF NOT EXISTS idx_wa_msg_system ON whatsapp_messages(system);');
+
     // SMTP Parolasını AES-256-GCM ile diskte şifrele (Migration)
     try {
         const currentSmtp = await db.get("SELECT id, pass FROM smtp_settings WHERE id = 1");
@@ -3526,7 +3550,7 @@ async function initWhatsApp() {
             }
         });
 
-        // Gelen WhatsApp Mesajlarını Dinle (1: Mutabıkız, 2: Fark Var Yanıt Botu)
+        // Gelen WhatsApp Mesajlarını Dinle (SADECE Fatura Sisteminden Giden Mesajların Yanıtları ve Kayıtlı Cariler)
         waSocket.ev.on('messages.upsert', async (chatUpdate) => {
             try {
                 if (!db) return;
@@ -3544,11 +3568,20 @@ async function initWhatsApp() {
                     const cleanPhone = String(resolvedPhone || '').replace(/[^0-9]/g, '');
                     const last10 = cleanPhone.slice(-10);
 
-                    console.log(`[WhatsApp Gelen Mesaj] JID: ${remoteJid} | Çözülen Numara: ${resolvedPhone} (${last10}) | Metin: "${text}"`);
-
                     if (last10.length < 7) continue;
 
-                    // Bu numaraya ait en güncel aktif mutabakatı bul
+                    console.log(`[WhatsApp Gelen Mesaj] JID: ${remoteJid} | Çözülen Numara: ${resolvedPhone} (${last10}) | Metin: "${text}"`);
+
+                    // 1. BU MESAJ FATURA SİSTEMİ İLE İLİŞKİLİ Mİ? (SADECE FATURA SİSTEMİNDEN GİDENLERİN YANITLARI)
+                    // A) Fatura sisteminden bu numaraya daha önce giden bir mesaj var mı?
+                    let previousFaturaMsg = await db.get(
+                        `SELECT firm_id, firm_name FROM whatsapp_messages 
+                         WHERE direction = 'OUTGOING' AND system = 'fatura' AND clean_phone LIKE ? 
+                         ORDER BY timestamp DESC LIMIT 1`,
+                        [`%${last10}`]
+                    );
+
+                    // B) Reconciliations (Mutabakat) tablosunda bu numara var mı?
                     let rec = await db.get(
                         `SELECT * FROM reconciliations 
                          WHERE phone LIKE ? 
@@ -3565,63 +3598,105 @@ async function initWhatsApp() {
                         [`%${last10}%`]
                     );
 
-                    if (!rec) {
-                        // Firmalar tablosundan da kontrol et
+                    // C) Firmalar tablosunda bu numara var mı?
+                    let matchedFirm = null;
+                    if (previousFaturaMsg && previousFaturaMsg.firm_id) {
+                        matchedFirm = await getFirmById(previousFaturaMsg.firm_id);
+                    }
+                    if (!matchedFirm && rec && rec.firm_id) {
+                        matchedFirm = await getFirmById(rec.firm_id);
+                    }
+                    if (!matchedFirm) {
                         const firmRows = await db.all("SELECT id, data FROM firms");
                         for (const row of firmRows) {
                             try {
                                 const firmData = JSON.parse(row.data);
-                                const fPhoneClean = String(firmData.phone || '').replace(/[^0-9]/g, '');
-                                if (fPhoneClean && (fPhoneClean.endsWith(last10) || last10.endsWith(fPhoneClean.slice(-10)))) {
-                                    rec = await db.get(
-                                        `SELECT * FROM reconciliations 
-                                         WHERE firm_id = ? 
-                                         ORDER BY 
-                                            (CASE 
-                                                WHEN status = 'DISPUTED' AND (response_note IS NULL OR response_note = '') THEN 0 
-                                                WHEN status = 'SENT' THEN 1 
-                                                WHEN status = 'DISPUTED' THEN 2 
-                                                WHEN status = 'PENDING_SEND' THEN 3 
-                                                ELSE 4 
-                                            END), 
-                                            updated_at DESC, id DESC 
-                                         LIMIT 1`,
-                                        [row.id]
-                                    );
-                                    if (rec) break;
+                                const pList = [firmData.phone, firmData.authorizedPhone, firmData.accountingPhone, firmData.companyPhone]
+                                    .filter(Boolean)
+                                    .map(p => String(p).replace(/[^0-9]/g, ''));
+                                if (pList.some(p => p.endsWith(last10) || last10.endsWith(p.slice(-10)))) {
+                                    matchedFirm = { id: row.id, ...firmData };
+                                    break;
                                 }
                             } catch (_) {}
                         }
                     }
 
-                    if (!rec) {
-                        console.log(`[WhatsApp Chatbot] Bu numaraya (${resolvedPhone}) ait mutabakat kaydı bulunamadı.`);
+                    // FİLTRE KONTROLÜ: Eğer Fatura Sistemi tarafından bu numaraya daha önce mesaj atılmamışsa,
+                    // aktif bir mutabakatı yoksa ve kayıtlı bir cari firma değilse (yani kişisel chat veya tetkik hastası ise):
+                    const isFaturaRelated = Boolean(previousFaturaMsg || rec || matchedFirm);
+                    if (!isFaturaRelated) {
+                        console.log(`[WhatsApp Filtre] Numara (${resolvedPhone}) Fatura Sistemi ile ilişkili değil. Gelen kutusuna kaydedilmedi.`);
                         continue;
                     }
 
-                    const firm = await getFirmById(rec.firm_id);
-                    const firmName = firm?.name || 'Değerli Müşterimiz';
-                    const approvalUrl = `${getBaseUrl()}/mutabakat/${rec.token}`;
+                    const firmId = matchedFirm?.id || previousFaturaMsg?.firm_id || rec?.firm_id || null;
+                    const firmName = matchedFirm?.name || previousFaturaMsg?.firm_name || (rec ? (await getFirmById(rec.firm_id))?.name : null) || 'Kayıtlı Müşteri';
 
-                    const replyMsg = 
-                        `Sayın Yetkili (*${firmName}*),\n\n` +
-                        `Cari hesap mutabakat işlemlerinizi resmi olarak onaylamak veya varsa itirazınızı iletmek için şirket yetkilisinin *Adı, Soyadı ve Görevi* ile birlikte aşağıdaki bağlantı üzerinden işlem yapılması gerekmektedir:\n\n` +
-                        `🌐 *Resmi Onay Bağlantısı:*\n` +
-                        `${approvalUrl}\n\n` +
-                        `Saygılarımızla,\n*OSGB Finans & Muhasebe Yönetimi*`;
+                    // Gelen mesajı whatsapp_messages tablosuna kaydet
+                    const incomingId = `in_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+                    const timestamp = new Date().toISOString();
+                    await db.run(
+                        `INSERT INTO whatsapp_messages (
+                            id, firm_id, firm_name, phone, clean_phone, direction, message_type, content, media_url, media_name, system, timestamp, is_read, metadata
+                        ) VALUES (?, ?, ?, ?, ?, 'INCOMING', 'TEXT', ?, NULL, NULL, 'fatura', ?, 0, ?)`,
+                        [incomingId, firmId, firmName, resolvedPhone, cleanPhone, text, timestamp, JSON.stringify({ remoteJid })]
+                    );
 
-                    try {
-                        await waSocket.sendMessage(remoteJid, { text: replyMsg }, { quoted: msg });
-                    } catch (sendErr) {
-                        if (resolvedPhone) {
-                            await waSocket.sendMessage(`${resolvedPhone}@s.whatsapp.net`, { text: replyMsg }, { quoted: msg }).catch(() => {});
+                    // Socket ile ön yüze anlık bildirim fırlat
+                    const unreadCountRow = await db.get("SELECT COUNT(*) as count FROM whatsapp_messages WHERE direction = 'INCOMING' AND is_read = 0 AND system = 'fatura'");
+                    const unreadCount = unreadCountRow?.count || 1;
+
+                    io.emit('new_wa_reply', {
+                        id: incomingId,
+                        firm_id: firmId,
+                        firm_name: firmName,
+                        phone: resolvedPhone,
+                        clean_phone: cleanPhone,
+                        direction: 'INCOMING',
+                        message_type: 'TEXT',
+                        content: text,
+                        timestamp,
+                        is_read: 0,
+                        system: 'fatura'
+                    });
+                    io.emit('wa_unread_count', { count: unreadCount });
+
+                    console.log(`[WhatsApp Gelen Kutusu] ${firmName} (${resolvedPhone}) yanıtı kaydedildi: "${text}" (Okunmamış: ${unreadCount})`);
+
+                    // Eğer aktif bir mutabakatı varsa, onay linkine yönlendirici yanıt vermeye devam et
+                    if (rec) {
+                        const firmObj = await getFirmById(rec.firm_id);
+                        const displayFirmName = firmObj?.name || firmName || 'Değerli Müşterimiz';
+                        const approvalUrl = `${getBaseUrl()}/mutabakat/${rec.token}`;
+
+                        const replyMsg = 
+                            `Sayın Yetkili (*${displayFirmName}*),\n\n` +
+                            `Cari hesap mutabakat işlemlerinizi resmi olarak onaylamak veya varsa itirazınızı iletmek için şirket yetkilisinin *Adı, Soyadı ve Görevi* ile birlikte aşağıdaki bağlantı üzerinden işlem yapılması gerekmektedir:\n\n` +
+                            `🌐 *Resmi Onay Bağlantısı:*\n` +
+                            `${approvalUrl}\n\n` +
+                            `Saygılarımızla,\n*OSGB Finans & Muhasebe Yönetimi*`;
+
+                        try {
+                            await waSocket.sendMessage(remoteJid, { text: replyMsg }, { quoted: msg });
+                            await logOutgoingWhatsAppMessage({
+                                firmId,
+                                firmName: displayFirmName,
+                                phone: resolvedPhone,
+                                messageType: 'RECONCILIATION',
+                                content: replyMsg,
+                                system: 'fatura'
+                            });
+                        } catch (sendErr) {
+                            if (resolvedPhone) {
+                                await waSocket.sendMessage(`${resolvedPhone}@s.whatsapp.net`, { text: replyMsg }, { quoted: msg }).catch(() => {});
+                            }
                         }
                     }
-                    console.log(`[WhatsApp Chatbot] ${firmName} (${resolvedPhone}) web mutabakat linkine yönlendirildi.`);
                     continue;
                 }
             } catch (e) {
-                console.error('[WhatsApp Chatbot] Mesaj işleme hatası:', e);
+                console.error('[WhatsApp Gelen Mesaj] Mesaj işleme hatası:', e);
             }
         });
     } catch (e) {
@@ -3639,6 +3714,85 @@ function formatPhoneForWhatsApp(phone) {
     else if (!clean.startsWith('90') && clean.length === 10) clean = '90' + clean;
     if (clean.length === 12 && clean.startsWith('90')) return clean;
     return clean.length >= 10 ? clean : null;
+}
+
+// Giden WhatsApp Mesajını Veritabanına Kaydetme ve Ön Yüze Bildirme
+async function logOutgoingWhatsAppMessage({ firmId, firmName, phone, messageType = 'TEXT', content, mediaUrl, mediaName, system = 'fatura', metadata = null }) {
+    if (!db) return null;
+    try {
+        const cleanPhone = String(phone || '').replace(/[^0-9]/g, '');
+        if (cleanPhone.length < 7) return null;
+        const last10 = cleanPhone.slice(-10);
+
+        let finalFirmId = firmId || null;
+        let finalFirmName = firmName || null;
+
+        if (!finalFirmName) {
+            const firmRows = await db.all("SELECT id, data FROM firms");
+            for (const row of firmRows) {
+                try {
+                    const firmData = JSON.parse(row.data);
+                    const pList = [firmData.phone, firmData.authorizedPhone, firmData.accountingPhone, firmData.companyPhone]
+                        .filter(Boolean)
+                        .map(p => String(p).replace(/[^0-9]/g, ''));
+                    if (pList.some(p => p.endsWith(last10) || last10.endsWith(p.slice(-10)))) {
+                        finalFirmId = row.id;
+                        finalFirmName = firmData.name;
+                        break;
+                    }
+                } catch (_) {}
+            }
+        }
+
+        const msgId = `out_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+        const timestamp = new Date().toISOString();
+
+        await db.run(
+            `INSERT INTO whatsapp_messages (
+                id, firm_id, firm_name, phone, clean_phone, direction, message_type, content, media_url, media_name, system, timestamp, is_read, metadata
+            ) VALUES (?, ?, ?, ?, ?, 'OUTGOING', ?, ?, ?, ?, ?, ?, 1, ?)`,
+            [
+                msgId,
+                finalFirmId,
+                finalFirmName,
+                phone,
+                cleanPhone,
+                messageType,
+                content || '',
+                mediaUrl || null,
+                mediaName || null,
+                system,
+                timestamp,
+                typeof metadata === 'object' ? JSON.stringify(metadata) : metadata
+            ]
+        );
+
+        const row = {
+            id: msgId,
+            firm_id: finalFirmId,
+            firm_name: finalFirmName,
+            phone,
+            clean_phone: cleanPhone,
+            direction: 'OUTGOING',
+            message_type: messageType,
+            content: content || '',
+            media_url: mediaUrl || null,
+            media_name: mediaName || null,
+            system,
+            timestamp,
+            is_read: 1,
+            metadata
+        };
+
+        if (system === 'fatura') {
+            io.emit('wa_message_sent', row);
+        }
+
+        return row;
+    } catch (err) {
+        console.error('[logOutgoingWhatsAppMessage] Hata:', err.message);
+        return null;
+    }
 }
 
 function getBaseUrl(req) {
@@ -4261,6 +4415,288 @@ app.post('/api/whatsapp/disconnect', authenticateToken, requireAdmin, async (req
     }
 });
 
+// Sadece aynı makineden (localhost) gelen isteklere izin ver - Tetkik köprüsü için
+function requireLocalhost(req, res, next) {
+    const ip = String(req.socket?.remoteAddress || '');
+    const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+    const forwarded = req.headers['x-forwarded-for'];
+    if (!isLocal || forwarded) {
+        return res.status(403).json({ success: false, error: 'Bu uç nokta yalnızca yerel servisler içindir.' });
+    }
+    next();
+}
+
+// WhatsApp Dahili Durum (Tetkik Sistemi veya yerel servisler için)
+app.get('/api/whatsapp/internal-status', requireLocalhost, (req, res) => {
+    res.json({
+        ready: isWaConnected,
+        qr: waQrCode,
+        phone: waUserPhone
+    });
+});
+
+// WhatsApp Dahili Bağlantı Kesme (Tetkik Sistemi veya yerel servisler için)
+app.post('/api/whatsapp/internal-disconnect', requireLocalhost, async (req, res) => {
+    try {
+        clearWaReconnectTimer();
+        isExplicitlyClosingWa = true;
+        if (waSocket) {
+            try {
+                waSocket.ev.removeAllListeners('connection.update');
+                waSocket.ev.removeAllListeners('creds.update');
+                waSocket.ev.removeAllListeners('messages.upsert');
+                await waSocket.logout().catch(() => {});
+                waSocket.end(undefined);
+            } catch (_) {}
+            waSocket = null;
+        }
+        isWaConnected = false;
+        waQrCode = null;
+        waUserPhone = null;
+        try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch (_) {}
+        fs.mkdirSync(waAuthDir, { recursive: true });
+        isExplicitlyClosingWa = false;
+        io.emit('wa_status', { isConnected: false, qrCode: null, phoneNumber: null });
+        res.json({ success: true, message: 'WhatsApp bağlantısı kesildi.' });
+    } catch (e) {
+        isExplicitlyClosingWa = false;
+        res.status(500).json({ error: 'Bağlantı kesilemedi: ' + e.message });
+    }
+});
+
+// Tetkik Sistemi vb. harici modüllerden WhatsApp mesajı gönderme (Tek WhatsApp hattı köprüsü)
+app.post('/api/whatsapp/send-external', requireLocalhost, async (req, res) => {
+    try {
+        const { system = 'tetkik', phone, message } = req.body;
+        if (!phone || !message) {
+            return res.status(400).json({ success: false, error: 'Telefon numarası ve mesaj metni gereklidir.' });
+        }
+        if (!isWaConnected || !waSocket) {
+            return res.status(503).json({ success: false, error: 'WhatsApp bağlantısı aktif değil. Lütfen Fatura Sistemi üzerinden QR kodu okutun.' });
+        }
+
+        const formattedPhone = formatPhoneForWhatsApp(phone);
+        if (!formattedPhone) {
+            return res.status(400).json({ success: false, error: 'Geçersiz telefon numarası.' });
+        }
+
+        const jid = `${formattedPhone}@s.whatsapp.net`;
+        await waSocket.sendMessage(jid, { text: String(message) });
+
+        // Tetkik mesajını da logla (ancak Fatura Inbox'a karışmaması için system = 'tetkik' olarak işaretle)
+        await logOutgoingWhatsAppMessage({
+            firmId: null,
+            firmName: system === 'tetkik_admin_otp' ? 'Sistem OTP' : 'Tetkik Takip Bildirimi',
+            phone: formattedPhone,
+            messageType: system === 'tetkik_admin_otp' ? 'OTP' : 'TEXT',
+            content: String(message),
+            system: system || 'tetkik'
+        });
+
+        res.json({ success: true });
+    } catch (err) {
+        console.error('[WhatsApp External Send] Hata:', err.message);
+        res.status(500).json({ success: false, error: err.message || 'Mesaj gönderilemedi.' });
+    }
+});
+
+// =========================================================================
+// WHATSAPP INBOX (GELEN KUTUSU VE MÜŞTERİ YANITLARI) API
+// =========================================================================
+
+// Gelen Kutusu Sohbet Listesi
+app.get('/api/whatsapp/inbox', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { search, filter } = req.query;
+
+        // Fatura sistemine ait mesajları son 10 hanesine göre gruplayarak son mesajı ve okunmamış sayısını al
+        const rows = await db.all(`
+            SELECT 
+                clean_phone,
+                phone,
+                firm_id,
+                firm_name,
+                content as last_content,
+                direction as last_direction,
+                message_type as last_message_type,
+                timestamp as last_timestamp,
+                (SELECT COUNT(*) FROM whatsapp_messages wm2 
+                 WHERE (wm2.clean_phone = wm1.clean_phone OR wm2.clean_phone LIKE '%' || SUBSTR(wm1.clean_phone, -10)) 
+                   AND wm2.direction = 'INCOMING' AND wm2.is_read = 0 AND wm2.system = 'fatura') as unread_count,
+                (SELECT COUNT(*) FROM whatsapp_messages wm3 
+                 WHERE (wm3.clean_phone = wm1.clean_phone OR wm3.clean_phone LIKE '%' || SUBSTR(wm1.clean_phone, -10)) 
+                   AND wm3.system = 'fatura') as total_messages
+            FROM whatsapp_messages wm1
+            WHERE wm1.system = 'fatura'
+              AND wm1.id IN (
+                SELECT id FROM (
+                    SELECT id, MAX(timestamp) 
+                    FROM whatsapp_messages 
+                    WHERE system = 'fatura'
+                    GROUP BY SUBSTR(clean_phone, -10)
+                )
+            )
+            ORDER BY last_timestamp DESC
+        `);
+
+        // Eksik firma isimleri varsa firmalar tablosundan zenginleştir
+        const firmRows = await db.all("SELECT id, data FROM firms");
+        const firmMap = new Map();
+        for (const fr of firmRows) {
+            try {
+                const fd = JSON.parse(fr.data);
+                firmMap.set(fr.id, fd.name);
+                const pList = [fd.phone, fd.authorizedPhone, fd.accountingPhone, fd.companyPhone]
+                    .filter(Boolean)
+                    .map(p => String(p).replace(/[^0-9]/g, '').slice(-10));
+                for (const p of pList) {
+                    if (p.length >= 7) firmMap.set(p, fd.name);
+                }
+            } catch (_) {}
+        }
+
+        let threads = rows.map(r => {
+            let firmName = r.firm_name;
+            const last10 = String(r.clean_phone || '').slice(-10);
+            if (!firmName || firmName === 'Kayıtlı Müşteri') {
+                if (r.firm_id && firmMap.has(r.firm_id)) firmName = firmMap.get(r.firm_id);
+                else if (firmMap.has(last10)) firmName = firmMap.get(last10);
+            }
+            return {
+                ...r,
+                firm_name: firmName || 'Cari Müşteri'
+            };
+        });
+
+        // Filtreleme
+        if (filter === 'unread') {
+            threads = threads.filter(t => t.unread_count > 0);
+        }
+
+        if (search) {
+            const s = String(search).toLowerCase().trim();
+            threads = threads.filter(t => 
+                (t.firm_name && t.firm_name.toLowerCase().includes(s)) ||
+                (t.clean_phone && t.clean_phone.includes(s)) ||
+                (t.last_content && t.last_content.toLowerCase().includes(s))
+            );
+        }
+
+        res.json({ threads });
+    } catch (e) {
+        console.error('WhatsApp inbox listeleme hatası:', e);
+        res.status(500).json({ error: 'Gelen kutusu alınamadı: ' + e.message });
+    }
+});
+
+// Belirli bir telefon numarasına ait mesajlaşma geçmişi
+app.get('/api/whatsapp/thread/:phone', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { phone } = req.params;
+        const clean = String(phone).replace(/[^0-9]/g, '');
+        const last10 = clean.slice(-10);
+
+        if (last10.length < 7) {
+            return res.status(400).json({ error: 'Geçersiz telefon numarası.' });
+        }
+
+        const messages = await db.all(
+            `SELECT * FROM whatsapp_messages 
+             WHERE (clean_phone = ? OR clean_phone LIKE ?) AND system = 'fatura'
+             ORDER BY timestamp ASC`,
+            [clean, `%${last10}`]
+        );
+
+        // Bu sohbetteki okunmamış gelen mesajları okundu olarak işaretle
+        await db.run(
+            `UPDATE whatsapp_messages SET is_read = 1 
+             WHERE (clean_phone = ? OR clean_phone LIKE ?) AND direction = 'INCOMING' AND system = 'fatura'`,
+            [clean, `%${last10}`]
+        );
+
+        const unreadCountRow = await db.get("SELECT COUNT(*) as count FROM whatsapp_messages WHERE direction = 'INCOMING' AND is_read = 0 AND system = 'fatura'");
+        io.emit('wa_unread_count', { count: unreadCountRow?.count || 0 });
+
+        res.json({ messages });
+    } catch (e) {
+        console.error('WhatsApp mesaj geçmişi hatası:', e);
+        res.status(500).json({ error: 'Mesaj geçmişi alınamadı: ' + e.message });
+    }
+});
+
+// Fatura Sisteminden Manuel Yanıt / Mesaj Gönderme
+app.post('/api/whatsapp/send', authenticateToken, async (req, res) => {
+    try {
+        const { phone, message, firmId, firmName } = req.body;
+        if (!phone || !message || !String(message).trim()) {
+            return res.status(400).json({ error: 'Telefon numarası ve mesaj metni zorunludur.' });
+        }
+        if (!isWaConnected || !waSocket) {
+            return res.status(503).json({ error: 'WhatsApp bağlı değil! Lütfen önce QR kodunu okutarak bağlantı sağlayın.' });
+        }
+
+        const formattedPhone = formatPhoneForWhatsApp(phone);
+        if (!formattedPhone) {
+            return res.status(400).json({ error: 'Geçersiz telefon numarası.' });
+        }
+
+        const jid = `${formattedPhone}@s.whatsapp.net`;
+        await waSocket.sendMessage(jid, { text: String(message).trim() });
+
+        const savedMsg = await logOutgoingWhatsAppMessage({
+            firmId: firmId || null,
+            firmName: firmName || null,
+            phone: formattedPhone,
+            messageType: 'TEXT',
+            content: String(message).trim(),
+            system: 'fatura'
+        });
+
+        res.json({ success: true, message: savedMsg });
+    } catch (err) {
+        console.error('[WhatsApp Send API] Mesaj gönderme hatası:', err);
+        res.status(500).json({ error: 'Mesaj iletilemedi: ' + err.message });
+    }
+});
+
+// Belirli bir sohbeti okundu olarak işaretle
+app.post('/api/whatsapp/mark-read', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { phone } = req.body;
+        if (!phone) return res.status(400).json({ error: 'Telefon numarası zorunludur.' });
+
+        const clean = String(phone).replace(/[^0-9]/g, '');
+        const last10 = clean.slice(-10);
+
+        await db.run(
+            `UPDATE whatsapp_messages SET is_read = 1 
+             WHERE (clean_phone = ? OR clean_phone LIKE ?) AND direction = 'INCOMING' AND system = 'fatura'`,
+            [clean, `%${last10}`]
+        );
+
+        const unreadCountRow = await db.get("SELECT COUNT(*) as count FROM whatsapp_messages WHERE direction = 'INCOMING' AND is_read = 0 AND system = 'fatura'");
+        io.emit('wa_unread_count', { count: unreadCountRow?.count || 0 });
+
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Toplam Okunmamış Fatura Mesajı Sayısı
+app.get('/api/whatsapp/unread-count', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.json({ unreadCount: 0 });
+        const unreadCountRow = await db.get("SELECT COUNT(*) as count FROM whatsapp_messages WHERE direction = 'INCOMING' AND is_read = 0 AND system = 'fatura'");
+        res.json({ unreadCount: unreadCountRow?.count || 0 });
+    } catch (e) {
+        res.json({ unreadCount: 0 });
+    }
+});
+
 // =========================================================================
 // SMTP / E-POSTA SERVİSİ (NODEMAILER)
 // =========================================================================
@@ -4509,6 +4945,17 @@ async function dispatchReconciliationItem(rec, req, stage = 'INITIAL') {
                     caption: caption
                 });
                 sentChannelsList.push('WHATSAPP');
+                await logOutgoingWhatsAppMessage({
+                    firmId: rec.firm_id,
+                    firmName: firm.name,
+                    phone: targetPhone,
+                    messageType: 'RECONCILIATION',
+                    content: caption,
+                    mediaUrl: filename,
+                    mediaName: filename,
+                    system: 'fatura',
+                    metadata: { reconciliationId: rec.id, period: rec.period, stage }
+                });
             } catch (waErr) {
                 console.error(`WhatsApp gönderim hatası (${targetPhone}):`, waErr.message);
                 errors.push(`WhatsApp: ${waErr.message}`);

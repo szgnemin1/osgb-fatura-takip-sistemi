@@ -1,5 +1,5 @@
 
-import { Firm, Transaction, TransactionType, PreparationItem, InvoiceType, GlobalSettings, PricingTier, ExpenseCategory, Expense, AppUser, TelegramConfig, TelegramAllowedUser, ReconciliationItem, WhatsAppStatus, SmtpConfig, ReconciliationStats, ReconciliationStage, QuarterScheduleInfo, AutopilotStatus } from '../types';
+import { Firm, Transaction, TransactionType, PreparationItem, InvoiceType, GlobalSettings, PricingTier, ExpenseCategory, Expense, AppUser, TelegramConfig, TelegramAllowedUser, ReconciliationItem, WhatsAppStatus, SmtpConfig, ReconciliationStats, ReconciliationStage, QuarterScheduleInfo, AutopilotStatus, WhatsAppInboxMessage, WhatsAppInboxThread } from '../types';
 
 const generateId = () => {
   return Date.now().toString(36) + Math.random().toString(36).substring(2);
@@ -885,6 +885,60 @@ export const db = {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'WhatsApp bağlantısı kesilemedi.');
     return data;
+  },
+
+  // WhatsApp Inbox (Müşteri Gelen Yanıtları) Metotları
+  getWhatsAppInbox: async (params?: { search?: string; filter?: string }): Promise<{ threads: WhatsAppInboxThread[] }> => {
+    let url = '/api/whatsapp/inbox';
+    const q = new URLSearchParams();
+    if (params?.search) q.append('search', params.search);
+    if (params?.filter) q.append('filter', params.filter);
+    const qs = q.toString();
+    if (qs) url += `?${qs}`;
+    const res = await fetchWithAuth(url);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'WhatsApp gelen kutusu alınamadı.');
+    return data;
+  },
+
+  getWhatsAppThread: async (phone: string): Promise<{ messages: WhatsAppInboxMessage[] }> => {
+    const res = await fetchWithAuth(`/api/whatsapp/thread/${encodeURIComponent(phone)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Mesaj geçmişi alınamadı.');
+    return data;
+  },
+
+  sendWhatsAppMessage: async (payload: { phone: string; message: string; firmId?: string; firmName?: string }): Promise<{ success: boolean; message: WhatsAppInboxMessage }> => {
+    const res = await fetchWithAuth('/api/whatsapp/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Mesaj gönderilemedi.');
+    return data;
+  },
+
+  markWhatsAppThreadRead: async (phone: string): Promise<{ success: boolean }> => {
+    const res = await fetchWithAuth('/api/whatsapp/mark-read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Okundu işaretlenemedi.');
+    return data;
+  },
+
+  getWhatsAppUnreadCount: async (): Promise<{ unreadCount: number }> => {
+    try {
+      const res = await fetchWithAuth('/api/whatsapp/unread-count');
+      const data = await res.json();
+      if (!res.ok) return { unreadCount: 0 };
+      return data;
+    } catch (_) {
+      return { unreadCount: 0 };
+    }
   },
 
   getReconciliations: async (period: string): Promise<{ items: ReconciliationItem[]; stats: ReconciliationStats; pendingItems?: ReconciliationItem[]; approvedItems?: ReconciliationItem[]; disputedItems?: ReconciliationItem[] }> => {
