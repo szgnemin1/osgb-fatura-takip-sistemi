@@ -3356,6 +3356,9 @@ let isWaInitializing = false;
 let isExplicitlyClosingWa = false;
 let waReconnectTimer = null;
 let waUnauthTimeoutCount = 0;
+let wa405RetryCount = 0;
+let waCachedVersion = null;
+let waCachedVersionAt = 0;
 
 const waAuthDir = path.join(dbDir, 'whatsapp_auth');
 if (!fs.existsSync(waAuthDir)) fs.mkdirSync(waAuthDir, { recursive: true });
@@ -3455,8 +3458,48 @@ async function initWhatsApp() {
     clearWaReconnectTimer();
     isWaInitializing = true;
     try {
-        const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+        const {
+            default: makeWASocket,
+            useMultiFileAuthState,
+            DisconnectReason,
+            fetchLatestBaileysVersion,
+            fetchLatestWaWebVersion
+        } = require('@whiskeysockets/baileys');
         const pino = require('pino');
+
+        // ÖNEMLİ NOT (405 HATASI ÖNLEMİ):
+        // Baileys içindeki gömülü WA Web protokol sürümü zamanla eskidiği için
+        // WhatsApp sunucuları el sıkışmayı HTTP 405 ile reddedip QR üretmez.
+        // Bu yüzden makeWASocket çağrısında her zaman güncel `version` verilmelidir.
+        let waVersion = waCachedVersion;
+        const VERSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 saat
+        if (!waVersion || (Date.now() - waCachedVersionAt) > VERSION_TTL_MS) {
+            try {
+                const latest = await fetchLatestBaileysVersion();
+                if (latest && Array.isArray(latest.version) && latest.version.length === 3) {
+                    waVersion = latest.version;
+                    waCachedVersion = waVersion;
+                    waCachedVersionAt = Date.now();
+                    console.log(`[WhatsApp] Güncel protokol sürümü alındı (Baileys): v${waVersion.join('.')}`);
+                }
+            } catch (verErr) {
+                console.warn('[WhatsApp] fetchLatestBaileysVersion başarısız, WA Web yedeği deneniyor:', verErr.message);
+            }
+
+            if (!waVersion && typeof fetchLatestWaWebVersion === 'function') {
+                try {
+                    const webLatest = await fetchLatestWaWebVersion({});
+                    if (webLatest && Array.isArray(webLatest.version) && webLatest.version.length === 3) {
+                        waVersion = webLatest.version;
+                        waCachedVersion = waVersion;
+                        waCachedVersionAt = Date.now();
+                        console.log(`[WhatsApp] Güncel protokol sürümü alındı (WA Web): v${waVersion.join('.')}`);
+                    }
+                } catch (webErr) {
+                    console.warn('[WhatsApp] fetchLatestWaWebVersion başarısız:', webErr.message);
+                }
+            }
+        }
 
         // Bozuk JSON veya kilitli auth durumunda otomatik onarım
         let authState;
@@ -3482,7 +3525,7 @@ async function initWhatsApp() {
             waSocket = null;
         }
 
-        waSocket = makeWASocket({
+        const socketConfig = {
             auth: state,
             printQRInTerminal: false,
             logger: pino({ level: 'silent' }),
@@ -3491,13 +3534,19 @@ async function initWhatsApp() {
             defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 25000,
             retryRequestDelayMs: 250
-        });
+        };
+        if (waVersion) {
+            socketConfig.version = waVersion;
+        }
+
+        waSocket = makeWASocket(socketConfig);
 
         waSocket.ev.on('creds.update', saveCreds);
 
         waSocket.ev.on('connection.update', (update) => {
             const { connection, lastDisconnect, qr } = update;
             if (qr) {
+                wa405RetryCount = 0;
                 waQrCode = qr;
                 isWaConnected = false;
                 io.emit('wa_status', { isConnected: false, qrCode: qr, phoneNumber: null });
@@ -3514,6 +3563,17 @@ async function initWhatsApp() {
                 console.log('[WhatsApp] Bağlantı kapandı, kod:', statusCode, 'Yeniden bağlanma:', shouldReconnect);
 
                 if (shouldReconnect) {
+                    // 405 (Protokol sürümü reddedildi): Önbellekteki sürümü sıfırla, bir sonraki denemede taze sürüm çek
+                    if (statusCode === 405) {
+                        waCachedVersion = null;
+                        waCachedVersionAt = 0;
+                        wa405RetryCount++;
+                        const backoffMs = Math.min(60000, 5000 * wa405RetryCount);
+                        console.warn(`[WhatsApp] 405 hatası alındı (deneme ${wa405RetryCount}). Protokol sürümü yenilenerek ${backoffMs / 1000}sn sonra tekrar denenecek.`);
+                        scheduleWaReconnect(backoffMs);
+                        return;
+                    }
+
                     const hasActiveSession = fs.existsSync(path.join(waAuthDir, 'creds.json'));
                     if (!hasActiveSession && statusCode === 408) {
                         waUnauthTimeoutCount++;
@@ -3535,6 +3595,7 @@ async function initWhatsApp() {
                     waQrCode = null;
                     waUserPhone = null;
                     waUnauthTimeoutCount = 0;
+                    wa405RetryCount = 0;
                     try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch (_) {}
                     fs.mkdirSync(waAuthDir, { recursive: true });
                     io.emit('wa_status', { isConnected: false, qrCode: null, phoneNumber: null });
@@ -3542,6 +3603,7 @@ async function initWhatsApp() {
             } else if (connection === 'open') {
                 clearWaReconnectTimer();
                 waUnauthTimeoutCount = 0;
+                wa405RetryCount = 0;
                 isWaConnected = true;
                 waQrCode = null;
                 waUserPhone = waSocket.user?.id ? waSocket.user.id.split(':')[0] : null;
@@ -4365,6 +4427,9 @@ app.post('/api/whatsapp/restart', authenticateToken, requireAdmin, async (req, r
     try {
         clearWaReconnectTimer();
         waUnauthTimeoutCount = 0;
+        wa405RetryCount = 0;
+        waCachedVersion = null;
+        waCachedVersionAt = 0;
         isExplicitlyClosingWa = true;
         if (waSocket) {
             try {
