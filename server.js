@@ -5543,6 +5543,185 @@ app.post('/api/reconciliation/update-contact', authenticateToken, requireAdmin, 
     }
 });
 
+// Toplu Firma İletişim Bilgilerini Güncelle (Telefon ve E-Posta)
+app.post('/api/reconciliation/bulk-update-contacts', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { updates } = req.body;
+        if (!Array.isArray(updates) || updates.length === 0) {
+            return res.status(400).json({ error: 'Güncellenecek firma listesi boş.' });
+        }
+
+        let updatedCount = 0;
+        for (const item of updates) {
+            if (!item || !item.firmId) continue;
+            const cleanPhone = String(item.phone || '').trim();
+            const cleanEmail = String(item.email || '').trim();
+
+            await db.run(
+                "UPDATE reconciliations SET phone = ?, email = ? WHERE firm_id = ?",
+                [cleanPhone, cleanEmail, item.firmId]
+            );
+
+            const firmRow = await db.get("SELECT data FROM firms WHERE id = ?", [item.firmId]);
+            if (firmRow) {
+                try {
+                    const fData = JSON.parse(firmRow.data);
+                    fData.phone = cleanPhone;
+                    fData.email = cleanEmail;
+                    await db.run("UPDATE firms SET data = ? WHERE id = ?", [JSON.stringify(fData), item.firmId]);
+                    updatedCount++;
+                } catch (_) {}
+            }
+        }
+
+        io.emit('db_updated');
+        res.json({ success: true, updatedCount, message: `${updatedCount} firmanın iletişim bilgileri güncellendi.` });
+    } catch (e) {
+        console.error('Toplu iletişim güncelleme hatası:', e);
+        res.status(500).json({ error: 'Toplu iletişim bilgileri güncellenemedi: ' + e.message });
+    }
+});
+
+// Fiyat Teklifini WhatsApp ve/veya E-Posta ile PDF Ekli Gönder
+app.post('/api/quotes/send', authenticateToken, async (req, res) => {
+    try {
+        const { firmId, firmName, phone, email, channel = 'whatsapp', subject, message, pdfBase64, fileName, saveContactToFirm } = req.body;
+        if (!pdfBase64) {
+            return res.status(400).json({ error: 'PDF verisi eksik.' });
+        }
+
+        const safeFileName = String(fileName || 'Fiyat_Teklifi.pdf').replace(/[^\w.-çğıöşüÇĞİÖŞÜ]/g, '_');
+        const cleanBase64 = String(pdfBase64).includes(',') ? String(pdfBase64).split(',')[1] : String(pdfBase64);
+        const pdfBuffer = Buffer.from(cleanBase64, 'base64');
+
+        if (!pdfBuffer || pdfBuffer.length < 100) {
+            return res.status(400).json({ error: 'Geçersiz PDF verisi.' });
+        }
+
+        const sendWa = channel === 'whatsapp' || channel === 'both';
+        const sendMail = channel === 'email' || channel === 'both';
+        if (!sendWa && !sendMail) {
+            return res.status(400).json({ error: 'En az bir gönderim kanalı (WhatsApp veya E-Posta) seçilmelidir.' });
+        }
+
+        const cleanPhone = String(phone || '').trim();
+        const cleanEmail = String(email || '').trim();
+
+        // İstenirse firma kartındaki telefon/e-posta bilgisini de güncelle
+        if (saveContactToFirm && firmId && db) {
+            const firmRow = await db.get("SELECT data FROM firms WHERE id = ?", [firmId]);
+            if (firmRow) {
+                try {
+                    const fData = JSON.parse(firmRow.data);
+                    if (cleanPhone) fData.phone = cleanPhone;
+                    if (cleanEmail) fData.email = cleanEmail;
+                    await db.run("UPDATE firms SET data = ? WHERE id = ?", [JSON.stringify(fData), firmId]);
+                    await db.run(
+                        "UPDATE reconciliations SET phone = COALESCE(NULLIF(?, ''), phone), email = COALESCE(NULLIF(?, ''), email) WHERE firm_id = ?",
+                        [cleanPhone, cleanEmail, firmId]
+                    );
+                    io.emit('db_updated');
+                } catch (_) {}
+            }
+        }
+
+        const sentChannels = [];
+        const errors = [];
+
+        // 1. WhatsApp Gönderimi
+        if (sendWa) {
+            const formattedPhone = formatPhoneForWhatsApp(cleanPhone);
+            if (!formattedPhone) {
+                errors.push('WhatsApp: Geçerli bir telefon numarası girilmemiş.');
+            } else if (!isWaConnected || !waSocket) {
+                errors.push('WhatsApp: WhatsApp bağlı değil. Lütfen Cari Mutabakat ekranından QR kodu okutun.');
+            } else {
+                try {
+                    const jid = `${formattedPhone}@s.whatsapp.net`;
+                    const caption = String(message || `Sayın Yetkili, ${firmName || ''} firmasına ait fiyat teklifimiz ekte sunulmuştur.`).trim();
+                    await waSocket.sendMessage(jid, {
+                        document: pdfBuffer,
+                        mimetype: 'application/pdf',
+                        fileName: safeFileName,
+                        caption
+                    });
+                    sentChannels.push('WHATSAPP');
+                    await logOutgoingWhatsAppMessage({
+                        firmId: firmId || null,
+                        firmName: firmName || null,
+                        phone: formattedPhone,
+                        messageType: 'QUOTE',
+                        content: caption,
+                        mediaUrl: safeFileName,
+                        mediaName: safeFileName,
+                        system: 'fatura',
+                        metadata: { type: 'QUOTE' }
+                    });
+                } catch (waErr) {
+                    console.error('[Fiyat Teklifi WhatsApp] Hata:', waErr.message);
+                    errors.push(`WhatsApp: ${waErr.message}`);
+                }
+            }
+        }
+
+        // 2. E-Posta Gönderimi
+        if (sendMail) {
+            const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+            if (!cleanEmail || !emailRegex.test(cleanEmail)) {
+                errors.push('E-Posta: Geçerli bir e-posta adresi girilmemiş.');
+            } else {
+                try {
+                    const smtp = await getSmtpSettings();
+                    if (!smtp || !smtp.host || !smtp.user) {
+                        throw new Error('SMTP sunucu ayarları yapılandırılmamış. Lütfen Cari Mutabakat > SMTP bölümünden ayarları kaydedin.');
+                    }
+                    const transporter = createMailTransporter(smtp);
+                    if (!transporter) {
+                        throw new Error('SMTP bağlantısı kurulamadı.');
+                    }
+                    const mailSubject = String(subject || `${firmName || ''} - Fiyat Teklifi`).trim();
+                    const mailText = String(message || `Sayın Yetkili,\n\n${firmName || ''} firmasına ait fiyat teklifimiz ekte PDF olarak sunulmuştur.\n\nSaygılarımızla.`).trim();
+                    const mailHtml = `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1e293b;line-height:1.6;">${mailText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>')}</div>`;
+
+                    await transporter.sendMail({
+                        from: `"OSGB Finans & Teklif" <${(smtp.from_address || smtp.user).trim()}>`,
+                        to: cleanEmail,
+                        subject: mailSubject,
+                        text: mailText,
+                        html: mailHtml,
+                        attachments: [
+                            {
+                                filename: safeFileName,
+                                content: pdfBuffer,
+                                contentType: 'application/pdf'
+                            }
+                        ]
+                    });
+                    sentChannels.push('EMAIL');
+                } catch (mailErr) {
+                    console.error('[Fiyat Teklifi E-Posta] Hata:', mailErr.message);
+                    errors.push(`E-Posta: ${mailErr.message}`);
+                }
+            }
+        }
+
+        if (sentChannels.length === 0) {
+            return res.status(400).json({ error: errors.join(' | ') || 'Teklif gönderilemedi.', errors });
+        }
+
+        res.json({
+            success: true,
+            sentChannels,
+            errors,
+            message: `${sentChannels.map(c => c === 'WHATSAPP' ? 'WhatsApp' : 'E-Posta').join(' ve ')} ile gönderildi.${errors.length ? ' (Uyarı: ' + errors.join(' | ') + ')' : ''}`
+        });
+    } catch (e) {
+        console.error('[Fiyat Teklifi Gönderim] Hata:', e);
+        res.status(500).json({ error: 'Teklif gönderilirken hata oluştu: ' + e.message });
+    }
+});
+
 // Yönetici Mutabakat Bildirim Ayarlarını Getir
 app.get('/api/reconciliation/settings', authenticateToken, async (req, res) => {
     try {

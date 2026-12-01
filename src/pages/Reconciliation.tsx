@@ -117,6 +117,67 @@ export const Reconciliation: React.FC = () => {
   const [editedPhone, setEditedPhone] = useState('');
   const [editedEmail, setEditedEmail] = useState('');
 
+  // Toplu Firma Telefon & E-Posta Giriş Modalı
+  const [showBulkContactModal, setShowBulkContactModal] = useState(false);
+  const [bulkContactRows, setBulkContactRows] = useState<{
+    firmId: string;
+    firmName: string;
+    phone: string;
+    email: string;
+    originalPhone: string;
+    originalEmail: string;
+  }[]>([]);
+  const [bulkContactSearch, setBulkContactSearch] = useState('');
+  const [bulkContactOnlyMissing, setBulkContactOnlyMissing] = useState(false);
+  const [isSavingBulkContacts, setIsSavingBulkContacts] = useState(false);
+
+  const openBulkContactModal = () => {
+    const allFirms = db.getFirms();
+    const sorted = [...allFirms].sort((a, b) => (a.name || '').localeCompare(b.name || '', 'tr'));
+    setBulkContactRows(
+      sorted.map(f => ({
+        firmId: f.id,
+        firmName: f.name || '',
+        phone: f.phone || '',
+        email: f.email || '',
+        originalPhone: f.phone || '',
+        originalEmail: f.email || ''
+      }))
+    );
+    setBulkContactSearch('');
+    setBulkContactOnlyMissing(false);
+    setShowBulkContactModal(true);
+  };
+
+  const handleBulkContactFieldChange = (firmId: string, field: 'phone' | 'email', value: string) => {
+    setBulkContactRows(prev => prev.map(row => row.firmId === firmId ? { ...row, [field]: value } : row));
+  };
+
+  const handleSaveBulkContacts = async () => {
+    const changed = bulkContactRows.filter(
+      r => r.phone.trim() !== r.originalPhone.trim() || r.email.trim() !== r.originalEmail.trim()
+    );
+    if (changed.length === 0) {
+      setShowBulkContactModal(false);
+      return;
+    }
+    setIsSavingBulkContacts(true);
+    setErrorMsg('');
+    try {
+      const res = await db.bulkUpdateReconciliationContacts(
+        changed.map(c => ({ firmId: c.firmId, phone: c.phone.trim(), email: c.email.trim() }))
+      );
+      await db.initData();
+      await loadData();
+      setSuccessMsg(res.message || `${changed.length} firmanın telefon / e-posta bilgisi güncellendi.`);
+      setShowBulkContactModal(false);
+    } catch (err: any) {
+      setErrorMsg(err.message || 'İletişim bilgileri kaydedilemedi.');
+    } finally {
+      setIsSavingBulkContacts(false);
+    }
+  };
+
   // İtiraz / Not Görüntüleme Modalı (Tablodan açılabilmesi için)
   const [selectedDisputeItem, setSelectedDisputeItem] = useState<ReconciliationItem | null>(null);
 
@@ -820,7 +881,7 @@ export const Reconciliation: React.FC = () => {
               )}
             </div>
             <p className="text-slate-400 text-[11px] mt-0.5">
-              Tarih seçimi ve gönderim otopilot tarafından yönetilir. Müşteri yanıtları doğrudan yönetici WhatsApp hattına iletilir.
+              Otopilot 4 çeyrek takvimini otomatik takip eder; dilerseniz aşağıdan manuel tarih seçip mutabakat hazırlayabilir veya toplu telefon bilgisi girebilirsiniz.
             </p>
           </div>
         </div>
@@ -847,6 +908,80 @@ export const Reconciliation: React.FC = () => {
             <span>Günlükler</span>
           </button>
         </div>
+      </div>
+
+      {/* 2B. MANUEL TARİH SEÇİMİ & FİRMA TELEFON GİRİŞ ÇUBUĞU */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 sm:p-3.5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center gap-2 bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5">
+            <Calendar className="w-4 h-4 text-blue-400 shrink-0" />
+            <span className="text-[11px] font-semibold text-slate-400 whitespace-nowrap">Mutabakat Tarihi:</span>
+            <input
+              type="date"
+              value={selectedPeriod}
+              onChange={(e) => {
+                setSelectedPeriod(e.target.value);
+                setSelectedQuarterKey(null);
+              }}
+              className="bg-transparent text-xs font-bold text-white outline-none cursor-pointer"
+            />
+          </div>
+
+          {/* Hızlı Çeyrek Dönem Seçimi */}
+          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl p-1">
+            {(['Q1', 'Q2', 'Q3', 'Q4'] as const).map(qKey => (
+              <button
+                key={qKey}
+                type="button"
+                onClick={() => selectQuarter(qKey)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                  selectedQuarterKey === qKey
+                    ? 'bg-blue-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                {qKey}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={handlePrepareList}
+            disabled={isPreparing}
+            className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors shadow-sm disabled:opacity-50"
+          >
+            {isPreparing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+            <span>Listeyi Hazırla</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowBatchModal(true)}
+            disabled={isSendingBatch || items.length === 0}
+            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors shadow-sm disabled:opacity-40"
+            title="Seçili tarihteki bekleyen mutabakatları toplu gönder"
+          >
+            {isSendingBatch ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+            <span>Toplu Gönder</span>
+          </button>
+        </div>
+
+        {/* Firma Telefon & İletişim Giriş Butonu */}
+        <button
+          type="button"
+          onClick={openBulkContactModal}
+          className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors shadow-md shadow-indigo-900/30 shrink-0"
+          title="Eldeki tüm firmaların WhatsApp telefon ve e-posta bilgilerini tek ekrandan hızlıca girin"
+        >
+          <Phone className="w-4 h-4" />
+          <span>Firma Telefonlarını Gir</span>
+          {stats.missingContact > 0 && (
+            <span className="bg-amber-400 text-slate-950 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full">
+              {stats.missingContact} eksik
+            </span>
+          )}
+        </button>
       </div>
 
       {/* 3. BÜYÜK 3 ODAK KARTI (KOLAY ANLAŞILIR KOKPİT) */}
@@ -3136,6 +3271,154 @@ export const Reconciliation: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* TOPLU FİRMA TELEFON & E-POSTA GİRİŞ MODALI */}
+      {showBulkContactModal && (() => {
+        const q = bulkContactSearch.toLowerCase().trim();
+        const filteredRows = bulkContactRows.filter(r => {
+          if (bulkContactOnlyMissing && r.phone.trim().length >= 10) return false;
+          if (!q) return true;
+          return r.firmName.toLowerCase().includes(q) || r.phone.includes(q) || r.email.toLowerCase().includes(q);
+        });
+        const changedCount = bulkContactRows.filter(
+          r => r.phone.trim() !== r.originalPhone.trim() || r.email.trim() !== r.originalEmail.trim()
+        ).length;
+        const missingPhoneCount = bulkContactRows.filter(r => r.phone.trim().length < 10).length;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden">
+              {/* Başlık */}
+              <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/70">
+                <div>
+                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <Phone className="w-5 h-5 text-indigo-400" />
+                    <span>Firma Telefon & E-Posta Bilgilerini Gir</span>
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Toplam <strong className="text-white">{bulkContactRows.length}</strong> firma • Telefonu eksik: <strong className="text-amber-400">{missingPhoneCount}</strong> • Değişiklik: <strong className="text-emerald-400">{changedCount}</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowBulkContactModal(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Arama ve Filtre */}
+              <div className="p-3 border-b border-slate-800 bg-slate-900 flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={bulkContactSearch}
+                    onChange={e => setBulkContactSearch(e.target.value)}
+                    placeholder="Firma adı, telefon veya e-posta ara..."
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 outline-none"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setBulkContactOnlyMissing(false)}
+                    className={`px-3 py-2 rounded-xl text-xs font-bold transition-colors ${!bulkContactOnlyMissing ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'}`}
+                  >
+                    Tümü ({bulkContactRows.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkContactOnlyMissing(true)}
+                    className={`px-3 py-2 rounded-xl text-xs font-bold transition-colors ${bulkContactOnlyMissing ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'}`}
+                  >
+                    Telefonu Eksik ({missingPhoneCount})
+                  </button>
+                </div>
+              </div>
+
+              {/* Liste */}
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-800/70">
+                <div className="grid grid-cols-12 gap-2 px-4 py-2 bg-slate-950/60 text-[10px] font-bold uppercase text-slate-400 sticky top-0 z-10 border-b border-slate-800">
+                  <div className="col-span-5">Firma Adı</div>
+                  <div className="col-span-3">Telefon (WhatsApp)</div>
+                  <div className="col-span-4">E-Posta Adresi</div>
+                </div>
+                {filteredRows.length === 0 ? (
+                  <div className="p-8 text-center text-slate-500 text-xs">
+                    Kriterlere uygun firma bulunamadı.
+                  </div>
+                ) : (
+                  filteredRows.map((row) => {
+                    const isDirty = row.phone.trim() !== row.originalPhone.trim() || row.email.trim() !== row.originalEmail.trim();
+                    return (
+                      <div
+                        key={row.firmId}
+                        className={`grid grid-cols-12 gap-2 px-4 py-2 items-center transition-colors ${isDirty ? 'bg-emerald-500/10' : 'hover:bg-slate-800/40'}`}
+                      >
+                        <div className="col-span-5 text-xs font-medium text-slate-200 truncate" title={row.firmName}>
+                          {row.firmName}
+                          {isDirty && <span className="ml-1.5 text-[10px] text-emerald-400 font-bold">●</span>}
+                        </div>
+                        <div className="col-span-3">
+                          <input
+                            type="tel"
+                            value={row.phone}
+                            onChange={e => handleBulkContactFieldChange(row.firmId, 'phone', e.target.value)}
+                            placeholder="05XX XXX XX XX"
+                            className={`w-full bg-slate-950 border rounded-lg px-2.5 py-1.5 text-xs text-white font-mono placeholder-slate-600 focus:border-indigo-500 outline-none ${
+                              row.phone.trim().length >= 10 ? 'border-slate-700' : 'border-amber-500/40'
+                            }`}
+                          />
+                        </div>
+                        <div className="col-span-4">
+                          <input
+                            type="email"
+                            value={row.email}
+                            onChange={e => handleBulkContactFieldChange(row.firmId, 'email', e.target.value)}
+                            placeholder="muhasebe@firma.com"
+                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-slate-600 focus:border-indigo-500 outline-none"
+                          />
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Alt Çubuk */}
+              <div className="p-3.5 px-4 border-t border-slate-800 bg-slate-950/70 flex items-center justify-between gap-3">
+                <span className="text-xs text-slate-400">
+                  {changedCount > 0 ? (
+                    <span className="text-emerald-400 font-semibold">{changedCount} firmada değişiklik yapıldı.</span>
+                  ) : (
+                    'Henüz değişiklik yapılmadı.'
+                  )}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowBulkContactModal(false)}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                  >
+                    Vazgeç
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveBulkContacts}
+                    disabled={isSavingBulkContacts || changedCount === 0}
+                    className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-40 transition-colors shadow-md"
+                  >
+                    {isSavingBulkContacts ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                    <span>Değişiklikleri Kaydet ({changedCount})</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
     </div>
   );

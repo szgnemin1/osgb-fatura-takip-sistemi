@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../services/db';
 import { Firm, PricingModel, GlobalSettings } from '../types';
-import { FileSignature, Search, Download, Settings, X, Save, CheckCircle, Clock, TrendingUp, Percent, Filter } from 'lucide-react';
+import { FileSignature, Search, Download, Settings, X, Save, CheckCircle, Clock, TrendingUp, Percent, Filter, Send, Mail, MessageSquare, Loader2 } from 'lucide-react';
 import { COMPANY_LOGO_BASE64 } from '../assets/logoBase64';
 import { ARIAL_BASE64 } from '../assets/arialBase64';
 import ReactQuill from 'react-quill';
@@ -42,6 +42,17 @@ const Quotes = () => {
   const [bulkRoundType, setBulkRoundType] = useState<'round' | 'ceil10' | 'ceil50' | 'none'>('round');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
   const [groups, setGroups] = useState<string[]>([]);
+
+  // WhatsApp / E-Posta Gönderim Modalı State'leri
+  const [sendModalFirm, setSendModalFirm] = useState<Firm | null>(null);
+  const [sendChannel, setSendChannel] = useState<'whatsapp' | 'email' | 'both'>('whatsapp');
+  const [sendPhone, setSendPhone] = useState('');
+  const [sendEmail, setSendEmail] = useState('');
+  const [sendSubject, setSendSubject] = useState('');
+  const [sendMessage, setSendMessage] = useState('');
+  const [saveContactToFirm, setSaveContactToFirm] = useState(true);
+  const [isSendingQuote, setIsSendingQuote] = useState(false);
+  const [sendFeedback, setSendFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     loadData();
@@ -129,117 +140,126 @@ const Quotes = () => {
     }
   };
 
+  const buildQuotePdf = async (firmId: string) => {
+    const quote = quotes[firmId];
+    if (!quote) throw new Error('Teklif verisi bulunamadı.');
+
+    const { default: jsPDF } = await import('jspdf');
+    await import('jspdf-autotable');
+
+    const processedIntro = introText
+      .replace(/{{FIRMA_ADI}}/g, quote.firmName)
+      .replace(/{{YIL}}/g, quoteYear.toString())
+      .replace(/{{ESKI_YIL}}/g, (quoteYear - 1).toString());
+      
+    const processedFooter = footerText
+      .replace(/{{FIRMA_ADI}}/g, quote.firmName)
+      .replace(/{{YIL}}/g, quoteYear.toString())
+      .replace(/{{ESKI_YIL}}/g, (quoteYear - 1).toString());
+
+    const introDataUrl = await createHtmlToImage(processedIntro, 800);
+    const footerDataUrl = await createHtmlToImage(processedFooter, 800);
+
+    const doc = new jsPDF();
+    
+    doc.addFileToVFS("Arial.ttf", ARIAL_BASE64);
+    doc.addFont("Arial.ttf", "Arial", "normal");
+    doc.addFont("Arial.ttf", "Arial", "bold"); 
+    
+    let currentY = 15;
+
+    if (COMPANY_LOGO_BASE64 && COMPANY_LOGO_BASE64.startsWith('data:image')) {
+        try {
+            const imgProps = doc.getImageProperties(COMPANY_LOGO_BASE64);
+            const maxLogoWidth = 40;
+            let finalW = maxLogoWidth;
+            let finalH = (imgProps.height * maxLogoWidth) / imgProps.width;
+            
+            if (finalH > 25) {
+                finalH = 25;
+                finalW = (imgProps.width * finalH) / imgProps.height;
+            }
+            
+            doc.addImage(COMPANY_LOGO_BASE64, 'PNG', 14, currentY, finalW, finalH);
+            currentY += finalH + 15;
+        } catch (e) {
+            doc.addImage(COMPANY_LOGO_BASE64, 'PNG', 14, currentY, 30, 30);
+            currentY += 45;
+        }
+    } else {
+        currentY += 10;
+    }
+
+    const rightX = 196;
+    const today = new Date().toLocaleDateString('tr-TR');
+    doc.setFont("Arial", "normal");
+    doc.setFontSize(12);
+    doc.text(`Tarih: ${today}`, rightX, 25, { align: 'right' });
+
+    if (introDataUrl) {
+        const props = doc.getImageProperties(introDataUrl);
+        const renderW = 180;
+        const renderH = (props.height * renderW) / props.width;
+        doc.addImage(introDataUrl, 'PNG', 14, currentY, renderW, renderH);
+        currentY += renderH + 10;
+    }
+
+    (doc as any).autoTable({
+        startY: currentY,
+        head: [['Kalem', 'Eski Değer / Fiyat', 'Yeni Değer / Fiyat']],
+        body: [
+            [
+                'Taban Kişi Limiti',
+                `${quote.currentBasePersonLimit} Kişi`,
+                `${quote.newBasePersonLimit || quote.currentBasePersonLimit} Kişi`
+            ],
+            [
+                'Taban Ücret (Aylık)',
+                `${quote.currentBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
+                `${quote.newBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`
+            ],
+            [
+                'Ekstra Kişi Başı Ücret',
+                `${quote.currentExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
+                `${quote.newExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`
+            ]
+        ],
+        styles: { font: 'Arial', fontStyle: 'normal', fontSize: 11, cellPadding: 5, textColor: [0,0,0], lineColor: [0,0,0], lineWidth: 0.1 },
+        headStyles: { fillColor: [255, 255, 255], textColor: [0,0,0] },
+        bodyStyles: { fillColor: [255, 255, 255] },
+        theme: 'plain',
+    });
+    
+    currentY = (doc as any).lastAutoTable.finalY + 15;
+
+    if (footerDataUrl) {
+        const props = doc.getImageProperties(footerDataUrl);
+        const renderW = 180;
+        const renderH = (props.height * renderW) / props.width;
+        
+        if (currentY + renderH > 280) {
+            doc.addPage();
+            currentY = 20;
+        }
+
+        doc.addImage(footerDataUrl, 'PNG', 14, currentY, renderW, renderH);
+    }
+
+    const safeName = quote.firmName.substring(0,20).replace(/[^a-zA-Z0-9çğıöşüÇĞİÖŞÜ]/g, '_');
+    const fileName = `${quoteYear}_Fiyat_Teklifi_${safeName}.pdf`;
+    return { doc, fileName, quote };
+  };
+
   const handleDownloadSingleQuote = async (firmId: string) => {
     const quote = quotes[firmId];
     if (!quote) return;
     setIsGenerating(firmId);
 
     try {
-      const { default: jsPDF } = await import('jspdf');
-      await import('jspdf-autotable');
+      const { doc, fileName } = await buildQuotePdf(firmId);
+      doc.save(fileName);
 
-      const processedIntro = introText
-        .replace(/{{FIRMA_ADI}}/g, quote.firmName)
-        .replace(/{{YIL}}/g, quoteYear.toString())
-        .replace(/{{ESKI_YIL}}/g, (quoteYear - 1).toString());
-        
-      const processedFooter = footerText
-        .replace(/{{FIRMA_ADI}}/g, quote.firmName)
-        .replace(/{{YIL}}/g, quoteYear.toString())
-        .replace(/{{ESKI_YIL}}/g, (quoteYear - 1).toString());
-
-      const introDataUrl = await createHtmlToImage(processedIntro, 800);
-      const footerDataUrl = await createHtmlToImage(processedFooter, 800);
-
-      const doc = new jsPDF();
-      
-      doc.addFileToVFS("Arial.ttf", ARIAL_BASE64);
-      doc.addFont("Arial.ttf", "Arial", "normal");
-      doc.addFont("Arial.ttf", "Arial", "bold"); 
-      
-      let currentY = 15;
-
-      if (COMPANY_LOGO_BASE64 && COMPANY_LOGO_BASE64.startsWith('data:image')) {
-          try {
-              const imgProps = doc.getImageProperties(COMPANY_LOGO_BASE64);
-              const maxLogoWidth = 40;
-              let finalW = maxLogoWidth;
-              let finalH = (imgProps.height * maxLogoWidth) / imgProps.width;
-              
-              if (finalH > 25) {
-                  finalH = 25;
-                  finalW = (imgProps.width * finalH) / imgProps.height;
-              }
-              
-              doc.addImage(COMPANY_LOGO_BASE64, 'PNG', 14, currentY, finalW, finalH);
-              currentY += finalH + 15;
-          } catch (e) {
-              doc.addImage(COMPANY_LOGO_BASE64, 'PNG', 14, currentY, 30, 30);
-              currentY += 45;
-          }
-      } else {
-          currentY += 10;
-      }
-
-      const rightX = 196;
-      const today = new Date().toLocaleDateString('tr-TR');
-      doc.setFont("Arial", "normal");
-      doc.setFontSize(12);
-      doc.text(`Tarih: ${today}`, rightX, 25, { align: 'right' });
-
-      if (introDataUrl) {
-          const props = doc.getImageProperties(introDataUrl);
-          const renderW = 180;
-          const renderH = (props.height * renderW) / props.width;
-          doc.addImage(introDataUrl, 'PNG', 14, currentY, renderW, renderH);
-          currentY += renderH + 10;
-      }
-
-      (doc as any).autoTable({
-          startY: currentY,
-          head: [['Kalem', 'Eski Değer / Fiyat', 'Yeni Değer / Fiyat']],
-          body: [
-              [
-                  'Taban Kişi Limiti',
-                  `${quote.currentBasePersonLimit} Kişi`,
-                  `${quote.newBasePersonLimit || quote.currentBasePersonLimit} Kişi`
-              ],
-              [
-                  'Taban Ücret (Aylık)',
-                  `${quote.currentBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
-                  `${quote.newBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`
-              ],
-              [
-                  'Ekstra Kişi Başı Ücret',
-                  `${quote.currentExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
-                  `${quote.newExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`
-              ]
-          ],
-          styles: { font: 'Arial', fontStyle: 'normal', fontSize: 11, cellPadding: 5, textColor: [0,0,0], lineColor: [0,0,0], lineWidth: 0.1 },
-          headStyles: { fillColor: [255, 255, 255], textColor: [0,0,0] },
-          bodyStyles: { fillColor: [255, 255, 255] },
-          theme: 'plain',
-      });
-      
-      currentY = (doc as any).lastAutoTable.finalY + 15;
-
-      if (footerDataUrl) {
-          const props = doc.getImageProperties(footerDataUrl);
-          const renderW = 180;
-          const renderH = (props.height * renderW) / props.width;
-          
-          if (currentY + renderH > 280) {
-              doc.addPage();
-              currentY = 20;
-          }
-
-          doc.addImage(footerDataUrl, 'PNG', 14, currentY, renderW, renderH);
-      }
-
-      const safeName = quote.firmName.substring(0,20).replace(/[^a-zA-Z0-9çğıöşüÇĞİÖŞÜ]/g, '_');
-      doc.save(`${quoteYear}_Fiyat_Teklifi_${safeName}.pdf`);
-
-      // Gncelle ve Kaydet
+      // Güncelle ve Kaydet
       const firmIndex = firms.findIndex(f => f.id === firmId);
       if (firmIndex !== -1) {
         const firm = firms[firmIndex];
@@ -248,7 +268,7 @@ const Quotes = () => {
         firm.proposedBaseFee = quote.newBaseFee;
         firm.proposedExtraPersonFee = quote.newExtraPersonFee;
         db.updateFirm(firm);
-        loadData(); // yeniden ykle
+        loadData();
       }
 
     } catch (err) {
@@ -256,6 +276,75 @@ const Quotes = () => {
       alert('PDF oluşturulurken bir hata oluştu.');
     } finally {
       setIsGenerating(null);
+    }
+  };
+
+  const openSendQuoteModal = (firm: Firm, defaultChannel: 'whatsapp' | 'email' | 'both') => {
+    const q = quotes[firm.id];
+    if (!q) return;
+    setSendModalFirm(firm);
+    setSendChannel(defaultChannel);
+    setSendPhone(firm.phone || '');
+    setSendEmail(firm.email || '');
+    setSendSubject(`${quoteYear} Yılı OSGB Fiyat Teklifi - ${firm.name}`);
+    setSendMessage(
+      `Sayın Yetkili (${firm.name}),\n\n` +
+      `${quoteYear} yılı OSGB hizmet fiyat teklifimiz ekte PDF olarak sunulmuştur.\n` +
+      `• Taban Kişi Limiti: ${q.newBasePersonLimit || q.currentBasePersonLimit} Kişi\n` +
+      `• Aylık Taban Ücret: ${q.newBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL\n` +
+      `• Ekstra Kişi Başı Ücret: ${q.newExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL\n\n` +
+      `Bilginize sunar, iyi çalışmalar dileriz.`
+    );
+    setSaveContactToFirm(true);
+    setSendFeedback(null);
+  };
+
+  const handleConfirmSendQuote = async () => {
+    if (!sendModalFirm) return;
+    setIsSendingQuote(true);
+    setSendFeedback(null);
+    try {
+      const { doc, fileName, quote } = await buildQuotePdf(sendModalFirm.id);
+      const pdfBase64 = doc.output('datauristring');
+
+      const res = await db.sendQuote({
+        firmId: sendModalFirm.id,
+        firmName: sendModalFirm.name,
+        phone: sendPhone.trim(),
+        email: sendEmail.trim(),
+        channel: sendChannel,
+        subject: sendSubject.trim(),
+        message: sendMessage.trim(),
+        pdfBase64,
+        fileName,
+        saveContactToFirm
+      });
+
+      // Teklif durumunu ONAYDA yap ve önerilen ücretleri kaydet
+      const firmIndex = firms.findIndex(f => f.id === sendModalFirm.id);
+      if (firmIndex !== -1) {
+        const updatedFirm = {
+          ...firms[firmIndex],
+          quoteStatus: 'ONAYDA' as const,
+          proposedBasePersonLimit: quote.newBasePersonLimit,
+          proposedBaseFee: quote.newBaseFee,
+          proposedExtraPersonFee: quote.newExtraPersonFee,
+          ...(saveContactToFirm && sendPhone.trim() ? { phone: sendPhone.trim() } : {}),
+          ...(saveContactToFirm && sendEmail.trim() ? { email: sendEmail.trim() } : {})
+        };
+        db.updateFirm(updatedFirm);
+        loadData();
+      }
+
+      setSendFeedback({ type: 'success', text: res.message || 'Fiyat teklifi başarıyla gönderildi.' });
+      setTimeout(() => {
+        setSendModalFirm(null);
+        setSendFeedback(null);
+      }, 1500);
+    } catch (err: any) {
+      setSendFeedback({ type: 'error', text: err.message || 'Teklif gönderilemedi.' });
+    } finally {
+      setIsSendingQuote(false);
     }
   };
 
@@ -639,14 +728,30 @@ const Quotes = () => {
                             </div>
                         </td>
                         <td className="px-2 py-3 align-middle text-center">
-                            <div className="flex gap-2 justify-center">
+                            <div className="flex gap-1.5 justify-center flex-wrap">
                                 <button 
                                     onClick={() => handleDownloadSingleQuote(firm.id)} 
                                     disabled={isGenerating === firm.id}
                                     className={`${isGenerating === firm.id ? 'bg-slate-600' : 'bg-blue-600 hover:bg-blue-500'} text-white p-2 rounded-lg transition-colors inline-flex justify-center items-center`}
                                     title="Fiyat Teklifi PDF İndir (İndirince Onaya Düşer)"
                                 >
-                                    <Download size={16} className={isGenerating === firm.id ? 'animate-pulse' : ''} />
+                                    <Download size={15} className={isGenerating === firm.id ? 'animate-pulse' : ''} />
+                                </button>
+
+                                <button 
+                                    onClick={() => openSendQuoteModal(firm, 'whatsapp')} 
+                                    className="bg-emerald-600 hover:bg-emerald-500 text-white p-2 rounded-lg transition-colors inline-flex justify-center items-center"
+                                    title="Fiyat Teklifini WhatsApp ile Gönder"
+                                >
+                                    <MessageSquare size={15} />
+                                </button>
+
+                                <button 
+                                    onClick={() => openSendQuoteModal(firm, 'email')} 
+                                    className="bg-sky-600 hover:bg-sky-500 text-white p-2 rounded-lg transition-colors inline-flex justify-center items-center"
+                                    title="Fiyat Teklifini E-Posta ile Gönder"
+                                >
+                                    <Mail size={15} />
                                 </button>
 
                                 {firm.quoteStatus === 'ONAYDA' && (
@@ -655,7 +760,7 @@ const Quotes = () => {
                                         className="bg-green-600 hover:bg-green-500 text-white p-2 rounded-lg transition-colors inline-flex justify-center items-center"
                                         title="Teklifi Onayla (Yeni Fiyatları Uygula)"
                                     >
-                                        <CheckCircle size={16} />
+                                        <CheckCircle size={15} />
                                     </button>
                                 )}
                             </div>
@@ -724,6 +829,164 @@ const Quotes = () => {
                 className="px-4 py-2 rounded-lg text-sm font-medium text-white bg-purple-600 hover:bg-purple-500 transition-colors flex items-center gap-2 shadow-lg shadow-purple-900/20"
               >
                 <Save size={16} /> Şablonu Kaydet
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {sendModalFirm && (
+        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-slate-900 rounded-2xl shadow-2xl border border-slate-700 w-full max-w-xl flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between p-4 border-b border-slate-800 bg-slate-950/70">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Send size={18} className="text-emerald-400" />
+                  <span>Fiyat Teklifini Gönder</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5 truncate max-w-md">{sendModalFirm.name}</p>
+              </div>
+              <button
+                onClick={() => !isSendingQuote && setSendModalFirm(null)}
+                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4 overflow-y-auto max-h-[75vh]">
+              {/* Kanal Seçimi */}
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1.5">Gönderim Kanalı</label>
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSendChannel('whatsapp')}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all ${
+                      sendChannel === 'whatsapp'
+                        ? 'bg-emerald-600/20 border-emerald-500 text-emerald-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <MessageSquare size={15} />
+                    <span>WhatsApp</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSendChannel('email')}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all ${
+                      sendChannel === 'email'
+                        ? 'bg-sky-600/20 border-sky-500 text-sky-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Mail size={15} />
+                    <span>E-Posta</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSendChannel('both')}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border transition-all ${
+                      sendChannel === 'both'
+                        ? 'bg-purple-600/20 border-purple-500 text-purple-300'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Send size={15} />
+                    <span>Her İkisi</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Telefon ve/veya E-Posta */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {(sendChannel === 'whatsapp' || sendChannel === 'both') && (
+                  <div className={sendChannel === 'whatsapp' ? 'sm:col-span-2' : ''}>
+                    <label className="text-xs font-semibold text-slate-400 block mb-1">WhatsApp Telefon Numarası</label>
+                    <input
+                      type="tel"
+                      value={sendPhone}
+                      onChange={e => setSendPhone(e.target.value)}
+                      placeholder="05XX XXX XX XX"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:border-emerald-500 outline-none"
+                    />
+                  </div>
+                )}
+                {(sendChannel === 'email' || sendChannel === 'both') && (
+                  <div className={sendChannel === 'email' ? 'sm:col-span-2' : ''}>
+                    <label className="text-xs font-semibold text-slate-400 block mb-1">E-Posta Adresi</label>
+                    <input
+                      type="email"
+                      value={sendEmail}
+                      onChange={e => setSendEmail(e.target.value)}
+                      placeholder="yetkili@firma.com"
+                      className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:border-sky-500 outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {(sendChannel === 'email' || sendChannel === 'both') && (
+                <div>
+                  <label className="text-xs font-semibold text-slate-400 block mb-1">E-Posta Konusu</label>
+                  <input
+                    type="text"
+                    value={sendSubject}
+                    onChange={e => setSendSubject(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:border-sky-500 outline-none"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1">Mesaj Metni (PDF otomatik eklenir)</label>
+                <textarea
+                  rows={5}
+                  value={sendMessage}
+                  onChange={e => setSendMessage(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:border-blue-500 outline-none resize-y"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={saveContactToFirm}
+                  onChange={e => setSaveContactToFirm(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900 text-emerald-500 focus:ring-0"
+                />
+                <span>Girilen telefon / e-posta bilgisini firma kartına da kaydet</span>
+              </label>
+
+              {sendFeedback && (
+                <div
+                  className={`p-3 rounded-xl text-xs font-medium border ${
+                    sendFeedback.type === 'success'
+                      ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/40 text-rose-300'
+                  }`}
+                >
+                  {sendFeedback.text}
+                </div>
+              )}
+            </div>
+
+            <div className="p-4 border-t border-slate-800 bg-slate-950/70 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={isSendingQuote}
+                onClick={() => setSendModalFirm(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 transition-colors"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                disabled={isSendingQuote}
+                onClick={handleConfirmSendQuote}
+                className="px-5 py-2 rounded-xl text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 transition-colors flex items-center gap-2 shadow-lg disabled:opacity-50"
+              >
+                {isSendingQuote ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}
+                <span>{isSendingQuote ? 'PDF Hazırlanıp Gönderiliyor...' : 'PDF ile Gönder'}</span>
               </button>
             </div>
           </div>

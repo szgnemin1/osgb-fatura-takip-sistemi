@@ -1058,6 +1058,39 @@ export const db = {
     return data;
   },
 
+  bulkUpdateReconciliationContacts: async (updates: { firmId: string; phone: string; email: string }[]): Promise<{ success: boolean; updatedCount: number; message?: string }> => {
+    const res = await fetchWithAuth('/api/reconciliation/bulk-update-contacts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ updates })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Toplu iletişim bilgileri güncellenemedi.');
+    return data;
+  },
+
+  sendQuote: async (payload: {
+    firmId: string;
+    firmName: string;
+    phone?: string;
+    email?: string;
+    channel: 'whatsapp' | 'email' | 'both';
+    subject?: string;
+    message?: string;
+    pdfBase64: string;
+    fileName: string;
+    saveContactToFirm?: boolean;
+  }): Promise<{ success: boolean; sentChannels: string[]; errors?: string[]; message?: string }> => {
+    const res = await fetchWithAuth('/api/quotes/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Teklif gönderilemedi.');
+    return data;
+  },
+
   getSmtpConfig: async (): Promise<SmtpConfig> => {
     const res = await fetchWithAuth('/api/smtp/config');
     const data = await res.json();
