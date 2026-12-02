@@ -216,17 +216,43 @@ function normalizeCompanyName(name) {
 // Tetkik Takip Eşitleme (Tarih Aralıklı & Yarı Manuel Seçim Desteği)
 async function reconcileWithTetkik(startDateStr = null, endDateStr = null, purgeOtherUnbilled = false) {
     try {
-        let tetkikDataPath = path.join(__dirname, 'osgb-tetkik-takip', 'global_data.json');
-        if (!fs.existsSync(tetkikDataPath)) {
-            tetkikDataPath = path.join(__dirname, '..', 'osgb-tetkik-takip', 'global_data.json');
+        const candidatePaths = [
+            process.env.TETKIK_DATA_PATH,
+            path.join(__dirname, 'osgb-tetkik-takip', 'global_data.json'),
+            path.join(__dirname, '..', 'osgb-tetkik-takip', 'global_data.json'),
+            'C:\\osgb-tetkik\\extracted\\osgb-tetkik-takip-sistemi-main\\global_data.json',
+            'C:\\osgb-tetkik\\app\\global_data.json',
+            'C:\\osgb-tetkik\\global_data.json',
+            'C:\\Users\\emins\\Downloads\\osgb-tetkik-takip\\global_data.json'
+        ].filter(Boolean);
+
+        let tetkikDataPath = candidatePaths.find(p => {
+            try { return fs.existsSync(p); } catch (_) { return false; }
+        }) || null;
+
+        let referrals = null;
+        if (tetkikDataPath) {
+            const tetkikRaw = JSON.parse(fs.readFileSync(tetkikDataPath, 'utf8'));
+            referrals = tetkikRaw.referrals || [];
+        } else {
+            // Dosya yolu farklı bir klasördeyse doğrudan çalışan Tetkik sunucusundan (localhost HTTP) çek
+            const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
+            try {
+                const resp = await fetch(`${tetkikUrl}/api/internal/referrals`, { signal: AbortSignal.timeout(8000) });
+                if (resp.ok) {
+                    const data = await resp.json();
+                    if (Array.isArray(data.referrals)) {
+                        referrals = data.referrals;
+                    }
+                }
+            } catch (httpErr) {
+                console.warn('[Tetkik Eşitleme] HTTP köprüsünden sevk çekilemedi:', httpErr.message);
+            }
         }
-        if (!fs.existsSync(tetkikDataPath)) {
-            tetkikDataPath = 'C:\\Users\\emins\\Downloads\\osgb-tetkik-takip\\global_data.json';
+
+        if (!referrals) {
+            return { success: false, reason: 'Tetkik veri dosyası bulunamadı ve Tetkik sunucusuna ulaşılamadı.' };
         }
-        if (!fs.existsSync(tetkikDataPath)) return { success: false, reason: 'Tetkik veri dosyası bulunamadı' };
-        
-        const tetkikRaw = JSON.parse(fs.readFileSync(tetkikDataPath, 'utf8'));
-        const referrals = tetkikRaw.referrals || [];
 
         let start = startDateStr ? new Date(startDateStr) : null;
         if (start && !isNaN(start.getTime())) start.setHours(0, 0, 0, 0);
@@ -330,6 +356,14 @@ async function reconcileWithTetkik(startDateStr = null, endDateStr = null, purge
                         matchedFirmId = f.id;
                         break;
                     }
+                }
+            }
+
+            // Pasif firma kontrolü: Pasif firmalara yeni sevk bağlanmaz
+            if (matchedFirmId) {
+                const matchedFirmObj = firmsList.find(f => String(f.id) === String(matchedFirmId));
+                if (matchedFirmObj && matchedFirmObj.isPassive) {
+                    continue;
                 }
             }
 
@@ -4490,6 +4524,27 @@ function requireLocalhost(req, res, next) {
     }
     next();
 }
+
+// Firma Pasif/Aktif Durumunu Tetkik Takip Sistemine Bildir (Tek Tıkla İki Sistemde Birden Gizleme)
+app.post('/api/firms/sync-passive', authenticateToken, async (req, res) => {
+    try {
+        const { firmId, firmName, isPassive } = req.body;
+        const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
+        try {
+            await fetch(`${tetkikUrl}/api/internal/firm-passive-sync`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: AbortSignal.timeout(4000),
+                body: JSON.stringify({ firmId, firmName, isPassive: Boolean(isPassive) })
+            });
+        } catch (syncErr) {
+            console.warn('[Pasif Senkron] Tetkik sunucusuna ulaşılamadı (kapalı olabilir):', syncErr.message);
+        }
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
 
 // WhatsApp Dahili Durum (Tetkik Sistemi veya yerel servisler için)
 app.get('/api/whatsapp/internal-status', requireLocalhost, (req, res) => {

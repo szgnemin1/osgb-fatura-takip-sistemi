@@ -1091,6 +1091,16 @@ export const db = {
     return data;
   },
 
+  syncFirmPassiveToTetkik: async (firmId: string, firmName: string, isPassive: boolean): Promise<void> => {
+    try {
+      await fetchWithAuth('/api/firms/sync-passive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ firmId, firmName, isPassive })
+      });
+    } catch (_) {}
+  },
+
   getSmtpConfig: async (): Promise<SmtpConfig> => {
     const res = await fetchWithAuth('/api/smtp/config');
     const data = await res.json();

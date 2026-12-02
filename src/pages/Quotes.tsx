@@ -59,7 +59,7 @@ const Quotes = () => {
   }, []);
 
   const loadData = () => {
-    const loadedFirms = db.getFirms() || [];
+    const loadedFirms = (db.getFirms() || []).filter(f => !f.isPassive);
     setFirms(loadedFirms);
     const loadedGroups = db.getFirmGroups ? db.getFirmGroups() : [];
     setGroups(loadedGroups);

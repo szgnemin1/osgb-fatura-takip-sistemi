@@ -66,6 +66,10 @@ export interface Firm {
 
   // Firma Gruplama (Grup 1, Grup 2 vb.)
   group?: string;
+
+  // Pasif Firma Durumu (Anlaşması bitmiş firmalar faturada ve sevkte görünmez)
+  isPassive?: boolean;
+  passiveDate?: string;
 }
 
 export enum TransactionType {

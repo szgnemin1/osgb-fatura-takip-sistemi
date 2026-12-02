@@ -4,7 +4,7 @@ import { db } from '../services/db';
 import { 
   Save, Building2, CheckCircle2, Trash2, Edit, Plus, X, Network, Stethoscope, 
   CheckSquare, Square, Search, FileText, Upload, Folder, Settings, Phone, Mail, 
-  User, MapPin, Hash, DollarSign, Layers 
+  User, MapPin, Hash, DollarSign, Layers, PauseCircle, PlayCircle 
 } from 'lucide-react';
 import { InvoiceType, Firm, PricingModel, PricingTier, ServiceType } from '../types';
 import * as XLSX from 'xlsx';
@@ -49,6 +49,7 @@ const FirmRegistration = () => {
   const [selectedFirms, setSelectedFirms] = useState<string[]>([]);
   const [firmGroups, setFirmGroups] = useState<string[]>([]);
   const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ACTIVE' | 'PASSIVE' | 'ALL'>('ACTIVE');
   const [isGroupModalOpen, setIsGroupModalOpen] = useState(false);
   
   // Arama State
@@ -438,6 +439,47 @@ const FirmRegistration = () => {
     }
   };
 
+  const handleTogglePassive = (firm: Firm) => {
+    const willBePassive = !firm.isPassive;
+    const msg = willBePassive
+      ? `"${firm.name}" firmasını PASİFE almak istediğinize emin misiniz?\n\nPasife alınan firma artık Fatura Hazırlık, Fiyat Teklifi ve Sevk ekranlarında görünmez. Geçmiş cari hareketleri silinmez; Excel'de gelirse pasif firma uyarısı verilir.`
+      : `"${firm.name}" firmasını tekrar AKTİF yapmak istediğinize emin misiniz?`;
+    if (!window.confirm(msg)) return;
+
+    const updated: Firm = {
+      ...firm,
+      isPassive: willBePassive,
+      passiveDate: willBePassive ? new Date().toISOString() : undefined
+    };
+    db.updateFirm(updated);
+    db.syncFirmPassiveToTetkik(firm.id, firm.name, willBePassive);
+    setSuccessMessage(willBePassive ? `"${firm.name}" pasife alındı.` : `"${firm.name}" tekrar aktife alındı.`);
+    setTimeout(() => setSuccessMessage(''), 3000);
+    loadFirms();
+  };
+
+  const handleBulkTogglePassive = (makePassive: boolean) => {
+    if (selectedFirms.length === 0) return;
+    const label = makePassive ? 'PASİFE' : 'AKTİFE';
+    if (!window.confirm(`Seçili ${selectedFirms.length} firmayı ${label} almak istediğinize emin misiniz?`)) return;
+
+    const nowIso = new Date().toISOString();
+    selectedFirms.forEach(id => {
+      const f = existingFirms.find(x => x.id === id);
+      if (!f) return;
+      db.updateFirm({
+        ...f,
+        isPassive: makePassive,
+        passiveDate: makePassive ? nowIso : undefined
+      });
+      db.syncFirmPassiveToTetkik(f.id, f.name, makePassive);
+    });
+    setSelectedFirms([]);
+    setSuccessMessage(`${selectedFirms.length} firma ${makePassive ? 'pasife' : 'aktife'} alındı.`);
+    setTimeout(() => setSuccessMessage(''), 3000);
+    loadFirms();
+  };
+
   const handleCancelEdit = () => {
     setFormData(initialFormState);
     setIsEditing(false);
@@ -462,7 +504,12 @@ const FirmRegistration = () => {
       }
   };
 
+  const activeFirmCount = existingFirms.filter(f => !f.isPassive).length;
+  const passiveFirmCount = existingFirms.filter(f => f.isPassive).length;
+
   const filteredFirms = existingFirms.filter(f => {
+    if (statusFilter === 'ACTIVE' && f.isPassive) return false;
+    if (statusFilter === 'PASSIVE' && !f.isPassive) return false;
     const q = searchTerm.toLowerCase();
     const matchesSearch = f.name.toLowerCase().includes(q) || (f.taxNumber || '').includes(q) || (f.contactPerson || '').toLowerCase().includes(q) || (f.email || '').toLowerCase().includes(q);
     const matchesGroup = selectedGroupFilter === 'ALL'
@@ -1092,11 +1139,35 @@ const FirmRegistration = () => {
       {/* Kayıtlı Firmalar Listesi */}
       <div className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl">
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3 mb-4">
-             <div className="flex items-center gap-3">
+             <div className="flex flex-wrap items-center gap-2">
                  <h3 className="text-xl font-bold text-slate-200">Kayıtlı Firmalar</h3>
                  <span className="text-xs px-2.5 py-0.5 rounded-full bg-slate-900 text-slate-400 border border-slate-700">
                      {filteredFirms.length} Firma
                  </span>
+                 {/* Aktif / Pasif / Tümü Sekmeleri */}
+                 <div className="flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 ml-1">
+                     <button
+                         type="button"
+                         onClick={() => { setStatusFilter('ACTIVE'); setSelectedFirms([]); }}
+                         className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${statusFilter === 'ACTIVE' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                     >
+                         Aktif ({activeFirmCount})
+                     </button>
+                     <button
+                         type="button"
+                         onClick={() => { setStatusFilter('PASSIVE'); setSelectedFirms([]); }}
+                         className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${statusFilter === 'PASSIVE' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                     >
+                         Pasif ({passiveFirmCount})
+                     </button>
+                     <button
+                         type="button"
+                         onClick={() => { setStatusFilter('ALL'); setSelectedFirms([]); }}
+                         className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${statusFilter === 'ALL' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                     >
+                         Tümü
+                     </button>
+                 </div>
              </div>
              
              <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
@@ -1150,6 +1221,18 @@ const FirmRegistration = () => {
                              <option value="__CLEAR__">Gruptan Çıkar</option>
                          </select>
 
+                         {statusFilter !== 'PASSIVE' ? (
+                             <button type="button" onClick={() => handleBulkTogglePassive(true)} className="bg-amber-700 hover:bg-amber-600 text-white px-3 py-2 rounded-lg text-xs flex items-center gap-1 transition-colors shadow-sm">
+                                 <PauseCircle className="w-3.5 h-3.5" />
+                                 Pasife Al ({selectedFirms.length})
+                             </button>
+                         ) : (
+                             <button type="button" onClick={() => handleBulkTogglePassive(false)} className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-2 rounded-lg text-xs flex items-center gap-1 transition-colors shadow-sm">
+                                 <PlayCircle className="w-3.5 h-3.5" />
+                                 Aktife Al ({selectedFirms.length})
+                             </button>
+                         )}
+
                          <button onClick={handleBulkDelete} className="bg-rose-600 hover:bg-rose-700 text-white px-3 py-2 rounded-lg text-xs flex items-center gap-1 transition-colors shadow-sm">
                              <Trash2 className="w-3.5 h-3.5" />
                              Sil ({selectedFirms.length})
@@ -1186,7 +1269,12 @@ const FirmRegistration = () => {
                             </td>
                             <td className="p-2 text-slate-200 font-medium overflow-hidden">
                                 <div className="truncate flex items-center gap-1.5" title={firm.name}>
-                                    <span className="truncate">{firm.name}</span>
+                                    <span className={`truncate ${firm.isPassive ? 'line-through text-slate-400' : ''}`}>{firm.name}</span>
+                                    {firm.isPassive && (
+                                        <span className="text-[9px] bg-rose-500/20 text-rose-300 px-1.5 py-0.5 rounded border border-rose-500/40 shrink-0 font-bold">
+                                            PASİF
+                                        </span>
+                                    )}
                                     {firm.group && (
                                         <span className="text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded border border-amber-500/30 shrink-0 font-normal">
                                             {firm.group}
@@ -1216,20 +1304,28 @@ const FirmRegistration = () => {
                                 {firm.isKdvExcluded ? <span className="text-yellow-500 font-bold block truncate">HARİÇ</span> : <span className="text-slate-500 block truncate">DAHİL</span>}
                             </td>
                             <td className="p-2 text-center">
-                                <div className="flex items-center justify-center gap-1 sm:gap-2">
+                                <div className="flex items-center justify-center gap-1">
+                                     <button 
+                                        type="button"
+                                        onClick={() => handleTogglePassive(firm)}
+                                        className={`p-1.5 rounded-lg transition-colors ${firm.isPassive ? 'text-emerald-400 hover:bg-emerald-500/10' : 'text-amber-400 hover:bg-amber-500/10'}`}
+                                        title={firm.isPassive ? 'Aktife Al (Fatura & Sevk Aç)' : 'Pasife Al (Anlaşması Bitti)'}
+                                    >
+                                        {firm.isPassive ? <PlayCircle className="w-4 h-4 sm:w-5 sm:h-5" /> : <PauseCircle className="w-4 h-4 sm:w-5 sm:h-5" />}
+                                    </button>
                                      <button 
                                         onClick={() => handleEdit(firm)}
-                                        className="p-2 text-blue-500 hover:bg-blue-500/10 rounded-lg transition-colors"
+                                        className="p-1.5 text-blue-500 hover:bg-blue-500/10 rounded-lg transition-colors"
                                         title="Düzenle"
                                     >
-                                        <Edit className="w-5 h-5" />
+                                        <Edit className="w-4 h-4 sm:w-5 sm:h-5" />
                                     </button>
                                      <button 
                                         onClick={() => handleDelete(firm.id, firm.name)}
-                                        className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg transition-colors"
+                                        className="p-1.5 text-rose-500 hover:bg-rose-500/10 rounded-lg transition-colors"
                                         title="Sil"
                                     >
-                                        <Trash2 className="w-5 h-5" />
+                                        <Trash2 className="w-4 h-4 sm:w-5 sm:h-5" />
                                     </button>
                                 </div>
                             </td>

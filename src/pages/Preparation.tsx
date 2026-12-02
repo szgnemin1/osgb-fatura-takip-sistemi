@@ -2,7 +2,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { db } from '../services/db';
 import { Firm, PreparationItem, TransactionType, GlobalSettings, InvoiceType, PricingModel, ServiceType } from '../types';
-import { Calculator, Save, ArrowRight, Upload, Search, CalendarCheck, Filter, FileSpreadsheet, XCircle, ListFilter, AlertCircle, Network, GitCompare, Download, Loader2, CheckCircle2, Building2, Folder, Settings, Plus, Stethoscope, } from 'lucide-react';
+import { Calculator, Save, ArrowRight, Upload, Search, CalendarCheck, Filter, FileSpreadsheet, XCircle, X, ListFilter, AlertCircle, Network, GitCompare, Download, Loader2, CheckCircle2, Building2, Folder, Settings, Plus, Stethoscope } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import * as XLSX from 'xlsx';
 import { GroupManagerModal } from '../components/GroupManagerModal';
@@ -44,6 +44,15 @@ const Preparation = () => {
   const [unmatchedPage, setUnmatchedPage] = useState(1);
   const unmatchedItemsPerPage = 50;
   const [showUnmatchedModal, setShowUnmatchedModal] = useState(false);
+
+  // Excel'de Pasif Firma Tespit Edildiğinde Gösterilecek Uyarı Listesi
+  const [passiveExcelAlerts, setPassiveExcelAlerts] = useState<{
+    firm: Firm;
+    excelName: string;
+    sgk: string;
+    count: number;
+    extra?: number;
+  }[]>([]);
   const [selectedMapping, setSelectedMapping] = useState<Record<number, string>>({});
 
   // Eşleşmeyen Tetkik/Sevk Kayıtları State
@@ -72,7 +81,8 @@ const Preparation = () => {
   const [isSyncingSevkler, setIsSyncingSevkler] = useState(false);
 
   const loadData = React.useCallback(() => {
-    const f = db.getFirms();
+    const allFirmsList = db.getFirms();
+    const f = allFirmsList.filter(firm => !firm.isPassive);
     setFirms(f);
     setGroups(db.getFirmGroups());
     setGlobalSettings(db.getGlobalSettings());
@@ -96,7 +106,7 @@ const Preparation = () => {
     // Faturalandırılmamış ve bekleyen faturaya henüz bağlanmamış sağlık hizmetleri
     const unbilledHealthRecords = extHealth.filter((s: any) => !s.isBilled && !lockedHealthRecordIds.has(s.id));
 
-    // Her sağlık kaydını ait olduğu firmaya ata
+    // Her sağlık kaydını ait olduğu firmaya ata (Pasif firmaların sevkleri hariç tutulur)
     const firmHealthRecordsMap: Record<string, any[]> = {};
     const unmatchedHealthList: any[] = [];
 
@@ -104,10 +114,14 @@ const Preparation = () => {
         if (s.matchedFirmId === '__SKIP__' || s.matchedFirmId === 'IGNORE') {
             return;
         }
-        const matchedFirm = s.matchedFirmId ? f.find(firm => firm.id === s.matchedFirmId) : null;
-        if (matchedFirm) {
-            if (!firmHealthRecordsMap[matchedFirm.id]) firmHealthRecordsMap[matchedFirm.id] = [];
-            firmHealthRecordsMap[matchedFirm.id].push(s);
+        const matchedAnyFirm = s.matchedFirmId ? allFirmsList.find(firm => firm.id === s.matchedFirmId) : null;
+        if (matchedAnyFirm && matchedAnyFirm.isPassive) {
+            // Pasif firmanın sevki ne faturada ne eşleşmeyenlerde gösterilir
+            return;
+        }
+        if (matchedAnyFirm) {
+            if (!firmHealthRecordsMap[matchedAnyFirm.id]) firmHealthRecordsMap[matchedAnyFirm.id] = [];
+            firmHealthRecordsMap[matchedAnyFirm.id].push(s);
         } else {
             unmatchedHealthList.push(s);
         }
@@ -634,6 +648,8 @@ const Preparation = () => {
             const updates: Record<string, number> = {};
             const extraUpdates: Record<string, number> = {};
             const unmapped: any[] = [];
+            const passiveDetected: { firm: Firm; excelName: string; sgk: string; count: number; extra?: number }[] = [];
+            const allFirmsNow = db.getFirms();
             const newUploadedIds: string[] = [];
             let matchedCount = 0;
 
@@ -651,6 +667,16 @@ const Preparation = () => {
                     const count = Number(countStr);
                     
                     if (id && !isNaN(count)) {
+                        const targetFirm = allFirmsNow.find(x => x.id === id);
+                        if (targetFirm && targetFirm.isPassive) {
+                            passiveDetected.push({
+                                firm: targetFirm,
+                                excelName: targetFirm.name,
+                                sgk: targetFirm.sgkNumber || '',
+                                count
+                            });
+                            continue;
+                        }
                         updates[id] = count;
                         newUploadedIds.push(id);
                         matchedCount++;
@@ -703,8 +729,19 @@ const Preparation = () => {
                         return;
                     }
 
-                    const matchedFirm = matchFirmBySgk(aggrItem.sgk, firms);
+                    const matchedFirm = matchFirmBySgk(aggrItem.sgk, allFirmsNow);
                     if (matchedFirm) {
+                        if (matchedFirm.isPassive) {
+                            // Pasif firma Excel'de geldi! Listeye ekleme, kullanıcıya uyarı listesine al.
+                            passiveDetected.push({
+                                firm: matchedFirm,
+                                excelName: aggrItem.name,
+                                sgk: aggrItem.sgk,
+                                count: aggrItem.count,
+                                extra: aggrItem.extra
+                            });
+                            return;
+                        }
                         updates[matchedFirm.id] = aggrItem.count;
                         if (aggrItem.extra !== undefined && aggrItem.extra > 0) {
                             extraUpdates[matchedFirm.id] = aggrItem.extra;
@@ -741,13 +778,18 @@ const Preparation = () => {
             });
             setUploadedFirmIds(newUploadedIds);
 
+            // Pasif firma uyarıları varsa modalı aç
+            if (passiveDetected.length > 0) {
+                setPassiveExcelAlerts(passiveDetected);
+            }
+
             // Eşleşmeyenleri Askıya Al
             if (unmapped.length > 0) {
                 setUnmatchedRows(unmapped);
                 setSelectedMapping({});
                 setUnmatchedPage(1);
                 setShowUnmatchedModal(true);
-            } else {
+            } else if (passiveDetected.length === 0) {
                 alert(`${matchedCount} firmanın çalışan sayıları SGK sicil no ile eşleştirilerek güncellendi.`);
             }
 
@@ -1913,6 +1955,106 @@ const formatCurrency = (val: number) => new Intl.NumberFormat('tr-TR', { style: 
                   * Bu sevkler firmanın ana faturası kesildiğinde otomatik olarak faturaya bağlanır.
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PASİF FİRMA EXCEL UYARI MODALI */}
+      {passiveExcelAlerts.length > 0 && (
+        <div className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-amber-500/60 rounded-2xl shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="p-4 border-b border-slate-800 bg-amber-950/30 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
+                  <AlertCircle className="w-6 h-6" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-amber-300">
+                    Pasif Firma Kaydı Tespit Edildi ({passiveExcelAlerts.length} Firma)
+                  </h3>
+                  <p className="text-xs text-slate-300 mt-0.5">
+                    Yüklediğiniz Excel dosyasında sistemde <b>PASİF</b> durumda olan firma(lar) bulundu. Bu firmalar faturaya otomatik eklenmedi.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPassiveExcelAlerts([])}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {passiveExcelAlerts.map((alertItem) => (
+                <div
+                  key={alertItem.firm.id}
+                  className="bg-slate-950 border border-slate-800 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-bold text-white">{alertItem.firm.name}</span>
+                      <span className="text-[10px] bg-rose-500/20 text-rose-300 px-1.5 py-0.5 rounded border border-rose-500/40 font-bold">
+                        PASİF FİRMA
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-1 flex flex-wrap gap-3 font-mono">
+                      <span>SGK: {alertItem.sgk || alertItem.firm.sgkNumber || '-'}</span>
+                      <span>Excel Çalışan: <b className="text-amber-300">{alertItem.count}</b></span>
+                      {alertItem.firm.passiveDate && (
+                        <span>Pasif Tarihi: {new Date(alertItem.firm.passiveDate).toLocaleDateString('tr-TR')}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const reactivated: Firm = { ...alertItem.firm, isPassive: false, passiveDate: undefined };
+                        db.updateFirm(reactivated);
+                        db.syncFirmPassiveToTetkik(alertItem.firm.id, alertItem.firm.name, false);
+                        setItems(prev => {
+                          const updated = {
+                            ...prev,
+                            [alertItem.firm.id]: {
+                              ...(prev[alertItem.firm.id] || { firmId: alertItem.firm.id, currentEmployeeCount: 0, extraItemAmount: 0 }),
+                              currentEmployeeCount: alertItem.count,
+                              ...(alertItem.extra && alertItem.extra > 0 ? { extraItemAmount: alertItem.extra } : {})
+                            }
+                          };
+                          db.savePreparationItems(Object.values(updated));
+                          return updated;
+                        });
+                        setUploadedFirmIds(prev => prev.includes(alertItem.firm.id) ? prev : [...prev, alertItem.firm.id]);
+                        setPassiveExcelAlerts(prev => prev.filter(x => x.firm.id !== alertItem.firm.id));
+                        loadData();
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors"
+                    >
+                      Aktife Al & Ekle
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPassiveExcelAlerts(prev => prev.filter(x => x.firm.id !== alertItem.firm.id))}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors"
+                    >
+                      Pasif Kalsın
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="p-3.5 px-4 border-t border-slate-800 bg-slate-950/70 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setPassiveExcelAlerts([])}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+              >
+                Tümünü Pasif Bırak & Kapat
+              </button>
             </div>
           </div>
         </div>
