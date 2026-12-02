@@ -5465,6 +5465,14 @@ async function prepareReconciliationsForPeriod(period) {
                 [firmId, period]
             );
 
+            // SADECE BORÇLU FİRMALAR (balance > 0.01 TL): Borcu olmayanlara mutabakat hazırlanmaz ve gönderilmez
+            if (balance <= 0.01) {
+                if (existing && (existing.status === 'PENDING_SEND' || existing.status === 'DRAFT')) {
+                    await db.run("DELETE FROM reconciliations WHERE id = ?", [existing.id]);
+                }
+                continue;
+            }
+
             const phone = firm.phone || existing?.phone || '';
             const email = firm.email || existing?.email || '';
 
@@ -5819,6 +5827,9 @@ app.post('/api/reconciliation/send-single', authenticateToken, requireAdmin, asy
         const { reconciliationId, stage = 'INITIAL', force = false } = req.body;
         const rec = await db.get("SELECT * FROM reconciliations WHERE id = ?", [reconciliationId]);
         if (!rec) return res.status(404).json({ error: 'Mutabakat kaydı bulunamadı.' });
+        if ((Number(rec.balance) || 0) <= 0.01) {
+            return res.status(400).json({ error: 'Bu firmanın borcu bulunmadığı için (bakiye ≤ 0 TL) mutabakat gönderilmez.' });
+        }
 
         if (stage === 'INITIAL' && !force) {
             const check = validateInitialSendDate(rec.period);
@@ -5881,9 +5892,10 @@ app.post('/api/reconciliation/send-batch', authenticateToken, requireAdmin, asyn
 
         const recs = await db.all(query, params);
 
-        // Gönderilebilir olanlar: Telefon veya E-posta adresinden en az biri olanlar
+        // Gönderilebilir olanlar: Borcu bulunan (balance > 0.01) ve Telefon veya E-posta adresinden en az biri olanlar
         const eligibleRecs = [];
         for (const r of recs) {
+            if ((Number(r.balance) || 0) <= 0.01) continue;
             const firm = await getFirmById(r.firm_id);
             const hasPhone = Boolean(formatPhoneForWhatsApp(r.phone || firm?.phone));
             const hasEmail = Boolean((r.email || firm?.email || '').trim().includes('@'));
@@ -5893,7 +5905,7 @@ app.post('/api/reconciliation/send-batch', authenticateToken, requireAdmin, asyn
         }
 
         if (eligibleRecs.length === 0) {
-            return res.status(400).json({ error: 'Gönderilecek geçerli iletişim bilgisi (Telefon veya E-posta) bulunan firma bulunamadı.' });
+            return res.status(400).json({ error: 'Gönderilecek borçlu ve geçerli iletişim bilgisi (Telefon veya E-posta) bulunan firma bulunamadı.' });
         }
 
         // Arka planda kuyruk başlat
@@ -6404,7 +6416,7 @@ async function runReconciliationAutopilot(forceCheck = false) {
             if (stage.stage === 'INITIAL') {
                 const pendingSendList = await db.all(
                     `SELECT r.* FROM reconciliations r 
-                     WHERE r.period = ? AND (r.status IN ('PENDING_SEND', 'DRAFT') OR r.sent_at IS NULL)`,
+                     WHERE r.period = ? AND r.balance > 0.01 AND (r.status IN ('PENDING_SEND', 'DRAFT') OR r.sent_at IS NULL)`,
                     [quarter.cutoffDate]
                 );
 
@@ -6425,7 +6437,7 @@ async function runReconciliationAutopilot(forceCheck = false) {
             } else {
                 const pendingReplyList = await db.all(
                     `SELECT r.* FROM reconciliations r 
-                     WHERE r.period = ? AND r.status = 'SENT' AND r.response_status IS NULL`,
+                     WHERE r.period = ? AND r.balance > 0.01 AND r.status = 'SENT' AND r.response_status IS NULL`,
                     [quarter.cutoffDate]
                 );
 
@@ -6660,7 +6672,7 @@ app.post('/api/reconciliation/remind-pending', authenticateToken, requireAdmin, 
         if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
         const { reconciliationIds, minDays = 0, stage = 'REMINDER_1' } = req.body;
 
-        let query = "SELECT * FROM reconciliations WHERE status = 'SENT'";
+        let query = "SELECT * FROM reconciliations WHERE status = 'SENT' AND balance > 0.01";
         const params = [];
 
         if (Array.isArray(reconciliationIds) && reconciliationIds.length > 0) {
