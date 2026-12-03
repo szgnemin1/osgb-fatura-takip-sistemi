@@ -897,6 +897,29 @@ function clearTerminalFailure(ipAddr) {
     terminalAttempts.delete(ipAddr);
 }
 
+// --- WHATSAPP ONAY KODU (GİRİŞ & KRİTİK İŞLEM OTP) YÖNETİMİ ---
+const loginOtpStore = new Map();  // userId -> { code, expiresAt, sentAt, phone }
+const actionOtpStore = new Map(); // actionId -> { code, actionType, reasonDetail, userId, expiresAt }
+
+function maskPhone(phone) {
+    const clean = String(phone || '').replace(/\D/g, '');
+    if (clean.length < 7) return clean;
+    return clean.slice(0, 4) + '****' + clean.slice(-4);
+}
+
+function generateSixDigitOtp() {
+    return String(Math.floor(100000 + Math.random() * 900000));
+}
+
+async function sendSecurityWhatsAppOtp(targetPhoneRaw, messageText) {
+    const formatted = formatPhoneForWhatsApp(targetPhoneRaw);
+    if (!formatted) throw new Error('Geçerli bir WhatsApp telefon numarası bulunamadı.');
+    if (!isWaConnected || !waSocket) throw new Error('WhatsApp hattı bağlı değil.');
+    const jid = `${formatted}@s.whatsapp.net`;
+    await waSocket.sendMessage(jid, { text: messageText });
+    return formatted;
+}
+
 // --- LOGIN ENDPOINT ---
 app.post('/api/login', async (req, res) => {
     const { username, password } = req.body;
@@ -930,30 +953,127 @@ app.post('/api/login', async (req, res) => {
         });
     }
 
-    // 2. Şifre Doğru! Eğer 2FA (Google Authenticator) Aktifse:
-    if (user.twoFactorEnabled && user.twoFactorSecret) {
+    // 2. Şifre Doğru! WhatsApp Onay Kodu ve/veya Google Authenticator (2FA) Kontrolü:
+    const hasGoogle2FA = Boolean(user.twoFactorEnabled && user.twoFactorSecret);
+    const userWaPhone = formatPhoneForWhatsApp(user.phone);
+    const canSendWaOtp = Boolean(userWaPhone && isWaConnected && waSocket);
+
+    if (canSendWaOtp || hasGoogle2FA) {
         const tempToken = jwt.sign(
             { id: user.id, username: user.username, role: user.role || 'user', purpose: '2fa_login' },
             JWT_SECRET,
             { expiresIn: '5m' }
         );
-        await logAuditEvent(req, 'LOGIN_2FA_PROMPT', { username: user.username }, 'PENDING', user.username);
-        return res.json({
-            require2FA: true,
-            tempToken,
-            username: user.username,
-            message: 'Lütfen Google Authenticator uygulamanızdaki 6 haneli doğrulama kodunu giriniz.'
-        });
+
+        let whatsappSent = false;
+        let maskedPhone = userWaPhone ? maskPhone(userWaPhone) : '';
+
+        if (canSendWaOtp) {
+            const otpCode = generateSixDigitOtp();
+            const otpMessage =
+                `🔐 *OSGB ProFinans — SİSTEME GİRİŞ ONAY KODU*\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `📌 *Sebep:* Sisteme Giriş Doğrulaması\n` +
+                `👤 *Kullanıcı:* ${user.username}\n` +
+                `🔑 *Onay Kodunuz:* *${otpCode}*\n` +
+                `⏰ *Geçerlilik:* 5 Dakika\n` +
+                `━━━━━━━━━━━━━━━━━━━━━\n` +
+                `Bu giriş işlemini siz yapmadıysanız kodu kimseyle paylaşmayın.`;
+
+            try {
+                await sendSecurityWhatsAppOtp(userWaPhone, otpMessage);
+                loginOtpStore.set(String(user.id), {
+                    code: otpCode,
+                    expiresAt: Date.now() + 5 * 60 * 1000,
+                    sentAt: Date.now(),
+                    phone: userWaPhone
+                });
+                whatsappSent = true;
+            } catch (waErr) {
+                console.error('[Login WA OTP] Gönderim hatası:', waErr.message);
+            }
+        }
+
+        if (whatsappSent || hasGoogle2FA) {
+            const twoFactorMethod = whatsappSent && hasGoogle2FA ? 'BOTH' : (whatsappSent ? 'WHATSAPP' : 'GOOGLE');
+            await logAuditEvent(req, 'LOGIN_2FA_PROMPT', { username: user.username, method: twoFactorMethod }, 'PENDING', user.username);
+            return res.json({
+                require2FA: true,
+                twoFactorMethod,
+                whatsappSent,
+                maskedPhone,
+                tempToken,
+                username: user.username,
+                message: whatsappSent && hasGoogle2FA
+                    ? `WhatsApp (${maskedPhone}) onay kodunu veya Google Authenticator kodunuzu giriniz.`
+                    : (whatsappSent
+                        ? `Telefonunuza (${maskedPhone}) WhatsApp ile gönderilen 6 haneli giriş onay kodunu giriniz.`
+                        : 'Lütfen Google Authenticator uygulamanızdaki 6 haneli doğrulama kodunu giriniz.')
+            });
+        }
     }
 
-    // 2FA yoksa giriş başarılı
+    // 2FA ve WhatsApp OTP aktif değilse (veya WhatsApp o an bağlı değilse kilitlenmeyi önlemek için) giriş tamamlanır
     clearFailedLogin(key);
     const token = jwt.sign({ id: user.id, username: user.username, role: user.role || 'user' }, JWT_SECRET, { expiresIn: '12h' });
     await logAuditEvent(req, 'LOGIN_SUCCESS', { username: user.username, role: user.role || 'user' }, 'SUCCESS', user.username);
-    res.json({ token, username: user.username, role: user.role || 'user' });
+    res.json({ token, username: user.username, role: user.role || 'user', phone: user.phone || '' });
 });
 
-// --- 2FA İLE GİRİŞİ TAMAMLAMA ENDPOINT'İ ---
+// --- GİRİŞ WHATSAPP ONAY KODUNU TEKRAR GÖNDER ---
+app.post('/api/login/resend-wa-otp', async (req, res) => {
+    try {
+        const { tempToken } = req.body;
+        if (!tempToken) return res.status(400).json({ error: 'Oturum anahtarı eksik.' });
+
+        let payload;
+        try {
+            payload = jwt.verify(tempToken, JWT_SECRET);
+            if (payload.purpose !== '2fa_login') return res.status(401).json({ error: 'Geçersiz oturum.' });
+        } catch (_) {
+            return res.status(401).json({ error: 'Oturum süresi doldu. Lütfen tekrar giriş yapınız.' });
+        }
+
+        const users = readUsers();
+        const user = users.find(u => String(u.id) === String(payload.id));
+        if (!user) return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
+
+        const userWaPhone = formatPhoneForWhatsApp(user.phone);
+        if (!userWaPhone) return res.status(400).json({ error: 'Kullanıcıya kayıtlı telefon numarası yok.' });
+        if (!isWaConnected || !waSocket) return res.status(503).json({ error: 'WhatsApp hattı şu an bağlı değil.' });
+
+        const prev = loginOtpStore.get(String(user.id));
+        if (prev && (Date.now() - prev.sentAt) < 25000) {
+            const waitSec = Math.ceil((25000 - (Date.now() - prev.sentAt)) / 1000);
+            return res.status(429).json({ error: `Yeni kod istemek için ${waitSec} saniye bekleyiniz.` });
+        }
+
+        const otpCode = generateSixDigitOtp();
+        const otpMessage =
+            `🔐 *OSGB ProFinans — SİSTEME GİRİŞ ONAY KODU*\n` +
+            `━━━━━━━━━━━━━━━━━━━━━\n` +
+            `📌 *Sebep:* Sisteme Giriş Doğrulaması (Yeniden Gönderim)\n` +
+            `👤 *Kullanıcı:* ${user.username}\n` +
+            `🔑 *Onay Kodunuz:* *${otpCode}*\n` +
+            `⏰ *Geçerlilik:* 5 Dakika\n` +
+            `━━━━━━━━━━━━━━━━━━━━━\n` +
+            `Bu giriş işlemini siz yapmadıysanız kodu kimseyle paylaşmayın.`;
+
+        await sendSecurityWhatsAppOtp(userWaPhone, otpMessage);
+        loginOtpStore.set(String(user.id), {
+            code: otpCode,
+            expiresAt: Date.now() + 5 * 60 * 1000,
+            sentAt: Date.now(),
+            phone: userWaPhone
+        });
+
+        res.json({ success: true, maskedPhone: maskPhone(userWaPhone), message: 'Yeni giriş onay kodu WhatsApp ile gönderildi.' });
+    } catch (e) {
+        res.status(500).json({ error: 'Onay kodu gönderilemedi: ' + e.message });
+    }
+});
+
+// --- 2FA (WHATSAPP OTP / GOOGLE AUTHENTICATOR) İLE GİRİŞİ TAMAMLAMA ENDPOINT'İ ---
 app.post('/api/login/2fa', async (req, res) => {
     const { tempToken, code } = req.body;
     if (!tempToken || !code) {
@@ -980,14 +1100,33 @@ app.post('/api/login/2fa', async (req, res) => {
     }
 
     const users = readUsers();
-    const user = users.find(u => u.id === payload.id);
-    if (!user || !user.twoFactorSecret) {
-        return res.status(404).json({ error: 'Kullanıcı veya 2FA yapılandırması bulunamadı.' });
+    const user = users.find(u => String(u.id) === String(payload.id));
+    if (!user) {
+        return res.status(404).json({ error: 'Kullanıcı bulunamadı.' });
     }
 
-    // Şifreli secret'ı çöz ve doğrula
-    const rawSecret = decryptSecret(user.twoFactorSecret);
-    const isValid = verifyTOTP(code, rawSecret, 1);
+    const cleanCode = String(code).trim();
+    let isValid = false;
+    let verifiedBy = '';
+
+    // 1. Önce WhatsApp Giriş Onay Kodunu kontrol et
+    const waOtpRecord = loginOtpStore.get(String(user.id));
+    if (waOtpRecord && Date.now() <= waOtpRecord.expiresAt && waOtpRecord.code === cleanCode) {
+        isValid = true;
+        verifiedBy = 'WHATSAPP_OTP';
+        loginOtpStore.delete(String(user.id));
+    }
+
+    // 2. Değilse ve Google Authenticator aktifse TOTP kontrol et
+    if (!isValid && user.twoFactorEnabled && user.twoFactorSecret) {
+        const rawSecret = decryptSecret(user.twoFactorSecret);
+        if (verifyTOTP(cleanCode, rawSecret, 1)) {
+            isValid = true;
+            verifiedBy = 'GOOGLE_TOTP';
+            loginOtpStore.delete(String(user.id));
+        }
+    }
+
     if (!isValid) {
         const failStatus = recordFailedLogin(key);
         if (failStatus.isLocked) {
@@ -998,15 +1137,175 @@ app.post('/api/login/2fa', async (req, res) => {
         }
         await logAuditEvent(req, '2FA_FAILED', { username: payload.username, remainingAttempts: failStatus.remainingAttempts }, 'FAILURE', payload.username);
         return res.status(400).json({
-            error: `Hatalı doğrulama kodu. Google Authenticator'daki güncel kodu giriniz. Kalan deneme hakkı: ${failStatus.remainingAttempts}`
+            error: `Hatalı veya süresi dolmuş onay kodu. Kalan deneme hakkı: ${failStatus.remainingAttempts}`
         });
     }
 
-    // 2FA Kodu Doğru!
+    // Doğrulama Başarılı!
     clearFailedLogin(key);
     const token = jwt.sign({ id: user.id, username: user.username, role: user.role || 'user' }, JWT_SECRET, { expiresIn: '12h' });
-    await logAuditEvent(req, 'LOGIN_2FA_SUCCESS', { username: user.username, role: user.role || 'user' }, 'SUCCESS', user.username);
-    res.json({ token, username: user.username, role: user.role || 'user' });
+    await logAuditEvent(req, 'LOGIN_2FA_SUCCESS', { username: user.username, role: user.role || 'user', verifiedBy }, 'SUCCESS', user.username);
+    res.json({ token, username: user.username, role: user.role || 'user', phone: user.phone || '' });
+});
+
+// --- KRİTİK İŞLEMLER (FABRİKA AYARI / VERİ SİLME) İÇİN YETKİLİ TELEFON WHATSAPP ONAY KODU ---
+app.post('/api/security/request-action-otp', authenticateToken, async (req, res) => {
+    try {
+        const { actionType = 'DELETE_DATA', reasonDetail = '' } = req.body;
+        const managerPhoneRaw = await getReconciliationManagerPhone();
+        const managerPhone = formatPhoneForWhatsApp(managerPhoneRaw);
+
+        if (!managerPhone) {
+            return res.status(400).json({
+                error: 'Yetkili telefon numarası tanımlı değil! Lütfen Ayarlar > Sıfırlama & Bakım veya Cari Mutabakat > Yönetici Bildirim Hattı kısmından yetkili telefon numarasını kaydedin.'
+            });
+        }
+        if (!isWaConnected || !waSocket) {
+            return res.status(503).json({
+                error: 'WhatsApp hattı bağlı değil. Silme / sıfırlama onay kodu gönderilebilmesi için önce WhatsApp bağlantısını aktif edin.'
+            });
+        }
+
+        const otpCode = generateSixDigitOtp();
+        const actionId = `act_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+
+        let title = '⚠️ *OSGB ProFinans — VERİ SİLME ONAY KODU*';
+        let reasonLine = `VERİ SİLME${reasonDetail ? ' (' + String(reasonDetail).slice(0, 120) + ')' : ''}`;
+        if (actionType === 'FACTORY_RESET') {
+            title = '🚨 *OSGB ProFinans — FABRİKA AYARLARINA DÖNME ONAY KODU*';
+            reasonLine = 'FABRİKA AYARLARINA DÖNME (Tüm Verilerin Sıfırlanması)';
+        } else if (actionType === 'CLEAR_TRANSACTIONS') {
+            title = '⚠️ *OSGB ProFinans — VERİ SİLME ONAY KODU*';
+            reasonLine = 'VERİ SİLME (Tüm Cari Hareketlerin Temizlenmesi)';
+        }
+
+        const messageText =
+            `${title}\n` +
+            `━━━━━━━━━━━━━━━━━━━━━\n` +
+            `📌 *Sebep:* ${reasonLine}\n` +
+            `👤 *İşlemi İsteyen:* ${req.user?.username || 'Bilinmiyor'}\n` +
+            `🔑 *Yetkili Onay Kodu:* *${otpCode}*\n` +
+            `⏰ *Geçerlilik:* 5 Dakika\n` +
+            `━━━━━━━━━━━━━━━━━━━━━\n` +
+            `Bu işlem geri alınamaz. Onaylamıyorsanız kodu paylaşmayınız.`;
+
+        await sendSecurityWhatsAppOtp(managerPhone, messageText);
+
+        actionOtpStore.set(actionId, {
+            code: otpCode,
+            actionType,
+            reasonDetail: String(reasonDetail || ''),
+            userId: req.user?.id,
+            username: req.user?.username,
+            expiresAt: Date.now() + 5 * 60 * 1000
+        });
+
+        await logAuditEvent(req, 'SECURITY_ACTION_OTP_SENT', { actionType, reasonDetail, target: maskPhone(managerPhone) }, 'PENDING');
+
+        res.json({
+            success: true,
+            actionId,
+            maskedPhone: maskPhone(managerPhone),
+            message: `Onay kodu yetkili telefon numarasına (${maskPhone(managerPhone)}) WhatsApp ile gönderildi.`
+        });
+    } catch (e) {
+        console.error('[Action OTP] Hata:', e);
+        res.status(500).json({ error: 'Yetkili onay kodu gönderilemedi: ' + e.message });
+    }
+});
+
+app.post('/api/security/verify-action-otp', authenticateToken, async (req, res) => {
+    try {
+        const { actionId, code, actionType } = req.body;
+        if (!actionId || !code) {
+            return res.status(400).json({ error: 'Onay kodu gereklidir.' });
+        }
+
+        const record = actionOtpStore.get(actionId);
+        if (!record) {
+            return res.status(400).json({ error: 'Geçersiz veya kullanılmış onay isteği. Lütfen yeni kod isteyin.' });
+        }
+        if (Date.now() > record.expiresAt) {
+            actionOtpStore.delete(actionId);
+            return res.status(400).json({ error: 'Onay kodunun süresi dolmuş (5 dk). Lütfen yeni kod isteyin.' });
+        }
+        if (actionType && record.actionType !== actionType) {
+            return res.status(400).json({ error: 'Bu onay kodu bu işlem için geçerli değildir.' });
+        }
+        if (String(code).trim() !== record.code) {
+            await logAuditEvent(req, 'SECURITY_ACTION_OTP_FAILED', { actionType: record.actionType, reasonDetail: record.reasonDetail }, 'FAILURE');
+            return res.status(400).json({ error: 'Hatalı onay kodu. Yetkili telefona gelen 6 haneli kodu doğru giriniz.' });
+        }
+
+        actionOtpStore.delete(actionId);
+
+        // Kısa ömürlü (2 dk) tek kullanımlık doğrulama kanıtı üret
+        const otpProofToken = jwt.sign(
+            { purpose: 'action_otp_verified', actionType: record.actionType, userId: req.user?.id },
+            JWT_SECRET,
+            { expiresIn: '2m' }
+        );
+
+        await logAuditEvent(req, 'SECURITY_ACTION_OTP_VERIFIED', { actionType: record.actionType, reasonDetail: record.reasonDetail }, 'SUCCESS');
+        res.json({ success: true, otpProofToken });
+    } catch (e) {
+        res.status(500).json({ error: 'Doğrulama hatası: ' + e.message });
+    }
+});
+
+// Yetkili Onay Kodu İle Fabrika Ayarlarına Dönme
+app.post('/api/system/factory-reset', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { otpProofToken } = req.body;
+        try {
+            const p = jwt.verify(otpProofToken || '', JWT_SECRET);
+            if (p.purpose !== 'action_otp_verified' || p.actionType !== 'FACTORY_RESET') {
+                return res.status(403).json({ error: 'Fabrika ayarlarına dönmek için yetkili telefon onay kodu zorunludur.' });
+            }
+        } catch (_) {
+            return res.status(403).json({ error: 'Fabrika ayarlarına dönmek için yetkili telefon onay kodu zorunludur.' });
+        }
+
+        // Güvenlik için sıfırlamadan önce mutlaka son bir yedek al
+        try { await createDatabaseBackup(); } catch (_) {}
+
+        await db.run('DELETE FROM firms');
+        await db.run('DELETE FROM transactions');
+        await db.run('DELETE FROM preparation');
+        await db.run('DELETE FROM expenses');
+        await db.run('DELETE FROM external_health');
+        await db.run('DELETE FROM reconciliations');
+
+        await logAuditEvent(req, 'SYSTEM_FACTORY_RESET', { verifiedByOtp: true }, 'SUCCESS');
+        io.emit('db_updated');
+        res.json({ success: true, message: 'Tüm veriler yetkili onayı ile sıfırlandı.' });
+    } catch (e) {
+        res.status(500).json({ error: 'Sıfırlama hatası: ' + e.message });
+    }
+});
+
+// Yetkili Onay Kodu İle Tüm Cari Hareketleri Temizleme
+app.post('/api/system/clear-transactions', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        const { otpProofToken } = req.body;
+        try {
+            const p = jwt.verify(otpProofToken || '', JWT_SECRET);
+            if (p.purpose !== 'action_otp_verified' || p.actionType !== 'CLEAR_TRANSACTIONS') {
+                return res.status(403).json({ error: 'Cari hareketleri silmek için yetkili telefon onay kodu zorunludur.' });
+            }
+        } catch (_) {
+            return res.status(403).json({ error: 'Cari hareketleri silmek için yetkili telefon onay kodu zorunludur.' });
+        }
+
+        try { await createDatabaseBackup(); } catch (_) {}
+        await db.run('DELETE FROM transactions');
+
+        await logAuditEvent(req, 'SYSTEM_CLEAR_TRANSACTIONS', { verifiedByOtp: true }, 'SUCCESS');
+        io.emit('db_updated');
+        res.json({ success: true, message: 'Tüm cari hareketler yetkili onayı ile temizlendi.' });
+    } catch (e) {
+        res.status(500).json({ error: 'Cari hareketler temizlenemedi: ' + e.message });
+    }
 });
 
 // --- ME (Mevcut Oturum Bilgisi) ---
@@ -1018,6 +1317,7 @@ app.get('/api/me', authenticateToken, (req, res) => {
         id: user.id, 
         username: user.username, 
         role: user.role || 'user', 
+        phone: user.phone || '',
         twoFactorEnabled: !!user.twoFactorEnabled,
         createdAt: user.createdAt || null 
     });
@@ -1189,6 +1489,7 @@ app.get('/api/users', authenticateToken, requireAdmin, (req, res) => {
             id: u.id,
             username: u.username,
             role: u.role || 'user',
+            phone: u.phone || '',
             twoFactorEnabled: !!u.twoFactorEnabled,
             createdAt: u.createdAt || null,
             updatedAt: u.updatedAt || null
@@ -1201,7 +1502,7 @@ app.get('/api/users', authenticateToken, requireAdmin, (req, res) => {
 // --- YENİ KULLANICI EKLEME (Admin) ---
 app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
     try {
-        const { username, password, role = 'user', twoFactorEnabled = false } = req.body;
+        const { username, password, role = 'user', phone = '', twoFactorEnabled = false } = req.body;
         if (!username || !username.trim()) {
             return res.status(400).json({ error: 'Kullanıcı adı gereklidir.' });
         }
@@ -1211,6 +1512,11 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
         }
         if (!password || password.trim().length < 4) {
             return res.status(400).json({ error: 'Şifre en az 4 karakter olmalıdır.' });
+        }
+        const cleanPhone = String(phone || '').trim();
+        const phoneDigits = cleanPhone.replace(/\D/g, '');
+        if (phoneDigits.length < 10) {
+            return res.status(400).json({ error: 'Kullanıcı için geçerli bir WhatsApp telefon numarası (en az 10 hane) zorunludur.' });
         }
 
         const users = readUsers();
@@ -1226,6 +1532,7 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
             username: trimmed,
             password: bcrypt.hashSync(password.trim(), 10),
             role: role === 'admin' ? 'admin' : 'user',
+            phone: cleanPhone,
             twoFactorEnabled: !!twoFactorEnabled,
             twoFactorSecret: secret,
             createdAt: new Date().toISOString()
@@ -1234,7 +1541,7 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
         users.push(newUser);
         writeUsers(users);
 
-        await logAuditEvent(req, 'USER_CREATED', { username: trimmed, role: newUser.role, twoFactorEnabled: newUser.twoFactorEnabled }, 'SUCCESS');
+        await logAuditEvent(req, 'USER_CREATED', { username: trimmed, role: newUser.role, phone: maskPhone(cleanPhone), twoFactorEnabled: newUser.twoFactorEnabled }, 'SUCCESS');
 
         res.json({
             success: true,
@@ -1243,6 +1550,7 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
                 id: newUser.id,
                 username: newUser.username,
                 role: newUser.role,
+                phone: newUser.phone,
                 twoFactorEnabled: newUser.twoFactorEnabled,
                 createdAt: newUser.createdAt
             }
@@ -1257,7 +1565,7 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
 app.put('/api/users/:id', authenticateToken, requireAdmin, async (req, res) => {
     try {
         const targetId = req.params.id;
-        const { username, password, role, twoFactorEnabled } = req.body;
+        const { username, password, role, phone, twoFactorEnabled } = req.body;
         const users = readUsers();
         const userIndex = users.findIndex(u => String(u.id) === String(targetId));
         if (userIndex === -1) {
@@ -1265,6 +1573,16 @@ app.put('/api/users/:id', authenticateToken, requireAdmin, async (req, res) => {
         }
 
         const user = users[userIndex];
+
+        if (phone !== undefined) {
+            const cleanPhone = String(phone || '').trim();
+            if (cleanPhone.replace(/\D/g, '').length < 10) {
+                return res.status(400).json({ error: 'Kullanıcı için geçerli bir WhatsApp telefon numarası (en az 10 hane) zorunludur.' });
+            }
+            user.phone = cleanPhone;
+        } else if (!user.phone || String(user.phone).replace(/\D/g, '').length < 10) {
+            return res.status(400).json({ error: 'Kullanıcı için geçerli bir WhatsApp telefon numarası (en az 10 hane) zorunludur.' });
+        }
 
         if (username && username.trim() && username.trim() !== user.username) {
             const trimmed = username.trim();
@@ -1314,6 +1632,7 @@ app.put('/api/users/:id', authenticateToken, requireAdmin, async (req, res) => {
                 id: user.id, 
                 username: user.username, 
                 role: user.role, 
+                phone: user.phone || '',
                 twoFactorEnabled: !!user.twoFactorEnabled, 
                 updatedAt: user.updatedAt 
             }

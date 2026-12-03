@@ -10,6 +10,7 @@ import { InvoiceType, Firm, PricingModel, PricingTier, ServiceType } from '../ty
 import * as XLSX from 'xlsx';
 import { v4 as uuidv4 } from 'uuid';
 import { GroupManagerModal } from '../components/GroupManagerModal';
+import { ActionOtpModal } from '../components/ActionOtpModal';
 
 const FirmRegistration = () => {
   const initialFormState: Omit<Firm, 'id'> = {
@@ -51,6 +52,11 @@ const FirmRegistration = () => {
   const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ACTIVE' | 'PASSIVE' | 'ALL'>('ACTIVE');
   const [isGroupModalOpen, setIsGroupModalOpen] = useState(false);
+  const [deleteOtpTarget, setDeleteOtpTarget] = useState<{
+    mode: 'single' | 'bulk';
+    ids: string[];
+    reasonDetail: string;
+  } | null>(null);
   
   // Arama State
   const [searchTerm, setSearchTerm] = useState('');
@@ -431,12 +437,11 @@ const FirmRegistration = () => {
   };
 
   const handleDelete = (id: string, name: string) => {
-    window.focus();
-    if (window.confirm(`${name} firmasını silmek istediğinize emin misiniz?`)) {
-        db.deleteFirm(id);
-        loadFirms();
-        window.focus();
-    }
+    setDeleteOtpTarget({
+      mode: 'single',
+      ids: [id],
+      reasonDetail: `Firma Silme: ${name}`
+    });
   };
 
   const handleTogglePassive = (firm: Firm) => {
@@ -495,13 +500,12 @@ const FirmRegistration = () => {
       else setSelectedFirms([...selectedFirms, id]);
   };
   const handleBulkDelete = () => {
-      window.focus();
       if (selectedFirms.length === 0) return;
-      if (window.confirm(`${selectedFirms.length} adet firmayı silmek istediğinize emin misiniz?`)) {
-          db.deleteFirmsBulk(selectedFirms);
-          loadFirms();
-          window.focus();
-      }
+      setDeleteOtpTarget({
+          mode: 'bulk',
+          ids: [...selectedFirms],
+          reasonDetail: `Toplu Firma Silme (${selectedFirms.length} Firma)`
+      });
   };
 
   const activeFirmCount = existingFirms.filter(f => !f.isPassive).length;
@@ -1346,6 +1350,26 @@ const FirmRegistration = () => {
               setExistingFirms(db.getFirms());
           }}
       />
+
+      {/* Yetkili Telefon Onaylı Firma Silme Modalı */}
+      {deleteOtpTarget && (
+          <ActionOtpModal
+              isOpen={true}
+              actionType="DELETE_DATA"
+              title="Firma Silme Yetkili Onayı"
+              reasonDetail={deleteOtpTarget.reasonDetail}
+              onClose={() => setDeleteOtpTarget(null)}
+              onVerified={() => {
+                  if (deleteOtpTarget.mode === 'single') {
+                      db.deleteFirm(deleteOtpTarget.ids[0]);
+                  } else {
+                      db.deleteFirmsBulk(deleteOtpTarget.ids);
+                      setSelectedFirms([]);
+                  }
+                  loadFirms();
+              }}
+          />
+      )}
     </div>
   );
 };

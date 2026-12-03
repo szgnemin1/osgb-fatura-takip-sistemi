@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, User, LogIn, AlertCircle, ShieldCheck, ArrowLeft, KeyRound } from 'lucide-react';
+import { Lock, User, LogIn, AlertCircle, ShieldCheck, ArrowLeft, KeyRound, MessageSquare, RefreshCw } from 'lucide-react';
 import { db } from '../services/db';
 
 const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
@@ -8,12 +8,17 @@ const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
     const [password, setPassword] = useState('');
     const [totpCode, setTotpCode] = useState('');
     const [tempToken, setTempToken] = useState('');
+    const [twoFactorMethod, setTwoFactorMethod] = useState<'GOOGLE' | 'WHATSAPP' | 'BOTH'>('GOOGLE');
+    const [maskedPhone, setMaskedPhone] = useState('');
+    const [infoMsg, setInfoMsg] = useState('');
+    const [isResending, setIsResending] = useState(false);
     const [error, setError] = useState('');
     const [isLoading, setIsLoading] = useState(false);
 
     const handleSubmitCredentials = async (e: React.FormEvent) => {
         e.preventDefault();
         setError('');
+        setInfoMsg('');
         setIsLoading(true);
 
         try {
@@ -27,6 +32,9 @@ const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
             if (res.ok) {
                 if (data.require2FA) {
                     setTempToken(data.tempToken);
+                    setTwoFactorMethod(data.twoFactorMethod || 'GOOGLE');
+                    setMaskedPhone(data.maskedPhone || '');
+                    setInfoMsg(data.message || '');
                     setStep('2fa');
                     setTotpCode('');
                     setError('');
@@ -43,6 +51,20 @@ const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
             setError('Sunucuya bağlanılamadı.');
         } finally {
             setIsLoading(false);
+        }
+    };
+
+    const handleResendWaOtp = async () => {
+        if (!tempToken) return;
+        setIsResending(true);
+        setError('');
+        try {
+            const res = await db.resendLoginWaOtp(tempToken);
+            setInfoMsg(res.message || 'Yeni giriş onay kodu WhatsApp ile gönderildi.');
+        } catch (err: any) {
+            setError(err.message || 'Kod tekrar gönderilemedi.');
+        } finally {
+            setIsResending(false);
         }
     };
 
@@ -141,15 +163,35 @@ const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
                     <>
                         <div className="p-8 text-center bg-slate-800/50 border-b border-slate-800">
                             <div className="w-16 h-16 bg-emerald-600 rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-lg shadow-emerald-500/20">
-                                <ShieldCheck className="w-8 h-8 text-white" />
+                                {twoFactorMethod === 'WHATSAPP' ? (
+                                    <MessageSquare className="w-8 h-8 text-white" />
+                                ) : (
+                                    <ShieldCheck className="w-8 h-8 text-white" />
+                                )}
                             </div>
-                            <h2 className="text-2xl font-bold text-white">İki Adımlı Doğrulama</h2>
+                            <h2 className="text-2xl font-bold text-white">
+                                {twoFactorMethod === 'WHATSAPP' ? 'WhatsApp Giriş Onayı' : 'İki Adımlı Doğrulama'}
+                            </h2>
                             <p className="text-slate-400 mt-2 text-sm">
-                                <strong>{username}</strong> hesabı Google Authenticator ile korunmaktadır.
+                                {twoFactorMethod === 'WHATSAPP' && (
+                                    <><strong>{username}</strong> için <strong className="text-emerald-400 font-mono">{maskedPhone}</strong> numarasına WhatsApp onay kodu gönderildi.</>
+                                )}
+                                {twoFactorMethod === 'BOTH' && (
+                                    <><strong>{username}</strong> için WhatsApp (<span className="text-emerald-400 font-mono">{maskedPhone}</span>) veya Google Authenticator kodunu giriniz.</>
+                                )}
+                                {twoFactorMethod === 'GOOGLE' && (
+                                    <><strong>{username}</strong> hesabı Google Authenticator ile korunmaktadır.</>
+                                )}
                             </p>
                         </div>
                         
                         <form onSubmit={handleSubmit2FA} className="p-8 space-y-6">
+                            {infoMsg && !error && (
+                                <div className="bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 px-4 py-2.5 rounded-lg text-xs text-center">
+                                    {infoMsg}
+                                </div>
+                            )}
+
                             {error && (
                                 <div className="bg-rose-500/10 border border-rose-500/20 text-rose-400 px-4 py-3 rounded-lg text-sm flex items-start gap-2">
                                     <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
@@ -159,7 +201,11 @@ const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
 
                             <div>
                                 <label className="block text-xs font-semibold text-slate-400 mb-2 uppercase tracking-wider text-center">
-                                    Google Authenticator 6 Haneli Kodu
+                                    {twoFactorMethod === 'WHATSAPP'
+                                        ? 'WhatsApp 6 Haneli Giriş Onay Kodu'
+                                        : (twoFactorMethod === 'BOTH'
+                                            ? 'WhatsApp veya Google Authenticator Kodu'
+                                            : 'Google Authenticator 6 Haneli Kodu')}
                                 </label>
                                 <div className="relative">
                                     <KeyRound className="absolute left-4 top-3.5 w-5 h-5 text-slate-500" />
@@ -180,9 +226,25 @@ const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
                                     />
                                 </div>
                                 <p className="text-xs text-slate-500 text-center mt-2">
-                                    Telefonunuzdaki Google Authenticator uygulamasını açıp 6 haneli kodu girin.
+                                    {twoFactorMethod === 'WHATSAPP'
+                                        ? 'Telefonunuza gelen WhatsApp mesajındaki 6 haneli onay kodunu giriniz.'
+                                        : (twoFactorMethod === 'BOTH'
+                                            ? 'WhatsApp mesajındaki kodu veya Google Authenticator kodunu girebilirsiniz.'
+                                            : 'Telefonunuzdaki Google Authenticator uygulamasını açıp 6 haneli kodu girin.')}
                                 </p>
                             </div>
+
+                            {(twoFactorMethod === 'WHATSAPP' || twoFactorMethod === 'BOTH') && (
+                                <button
+                                    type="button"
+                                    disabled={isResending}
+                                    onClick={handleResendWaOtp}
+                                    className="w-full py-2 text-xs text-emerald-400 hover:text-emerald-300 flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                    <RefreshCw className={`w-3.5 h-3.5 ${isResending ? 'animate-spin' : ''}`} />
+                                    <span>{isResending ? 'Gönderiliyor...' : 'WhatsApp Onay Kodunu Tekrar Gönder'}</span>
+                                </button>
+                            )}
 
                             <button 
                                 type="submit" 

@@ -11,6 +11,7 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import * as XLSX from 'xlsx';
 import { GlobalSettings, AppUser, TelegramConfig, TelegramAllowedUser } from '../types';
+import { ActionOtpModal } from '../components/ActionOtpModal';
 
 const Settings = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -67,6 +68,7 @@ const Settings = () => {
   // Yeni Kullanıcı Ekleme Modalı State
   const [showAddModal, setShowAddModal] = useState(false);
   const [addUsername, setAddUsername] = useState('');
+  const [addPhone, setAddPhone] = useState('');
   const [addPassword, setAddPassword] = useState('');
   const [addPasswordConfirm, setAddPasswordConfirm] = useState('');
   const [addRole, setAddRole] = useState<'admin' | 'user'>('user');
@@ -77,11 +79,19 @@ const Settings = () => {
   // Kullanıcı Düzenleme / Şifre Sıfırlama Modalı State
   const [editingUser, setEditingUser] = useState<AppUser | null>(null);
   const [editUsername, setEditUsername] = useState('');
+  const [editPhone, setEditPhone] = useState('');
   const [editPassword, setEditPassword] = useState('');
   const [editRole, setEditRole] = useState<'admin' | 'user'>('user');
   const [editTwoFactor, setEditTwoFactor] = useState(false);
   const [editUserError, setEditUserError] = useState('');
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
+
+  // Kritik İşlem (Fabrika Ayarı / Cari Temizleme) Yetkili WhatsApp Onay Modalı
+  const [dangerOtpModal, setDangerOtpModal] = useState<{
+    actionType: 'FACTORY_RESET' | 'CLEAR_TRANSACTIONS';
+    title: string;
+    reasonDetail: string;
+  } | null>(null);
 
   // Telegram Bot State
   const [telegramConfig, setTelegramConfig] = useState<TelegramConfig | null>(null);
@@ -389,17 +399,24 @@ const Settings = () => {
       return;
     }
 
+    if (addPhone.replace(/\D/g, '').length < 10) {
+      setAddUserError('Kullanıcı için geçerli bir WhatsApp telefon numarası (en az 10 hane) zorunludur.');
+      return;
+    }
+
     setIsSubmittingAdd(true);
     try {
       await db.createUser({
         username: addUsername.trim(),
         password: addPassword,
         role: addRole,
+        phone: addPhone.trim(),
         twoFactorEnabled: addTwoFactor
       });
 
       setShowAddModal(false);
       setAddUsername('');
+      setAddPhone('');
       setAddPassword('');
       setAddPasswordConfirm('');
       setAddRole('user');
@@ -417,6 +434,7 @@ const Settings = () => {
   const handleOpenEdit = (user: AppUser) => {
     setEditingUser(user);
     setEditUsername(user.username);
+    setEditPhone(user.phone || '');
     setEditPassword('');
     setEditRole(user.role);
     setEditTwoFactor(!!user.twoFactorEnabled);
@@ -433,6 +451,11 @@ const Settings = () => {
       return;
     }
 
+    if (editPhone.replace(/\D/g, '').length < 10) {
+      setEditUserError('Kullanıcı için geçerli bir WhatsApp telefon numarası (en az 10 hane) zorunludur.');
+      return;
+    }
+
     if (editPassword && editPassword.length < 4) {
       setEditUserError('Şifre belirlenecekse en az 4 karakter olmalıdır.');
       return;
@@ -444,6 +467,7 @@ const Settings = () => {
         username: editUsername.trim(),
         password: editPassword || undefined,
         role: editRole,
+        phone: editPhone.trim(),
         twoFactorEnabled: editTwoFactor
       });
 
@@ -564,19 +588,19 @@ const Settings = () => {
   };
 
   const handleFactoryReset = () => {
-    window.focus();
-    if(!window.confirm("⚠️ DİKKAT: TÜM VERİLER SİLİNECEK! \n\nFabrika ayarlarına dönmek istediğinize emin misiniz?")) return;
-    db.factoryReset();
-    alert("Tüm veriler silindi. Uygulama yeniden başlatılıyor.");
-    window.location.reload();
+    setDangerOtpModal({
+      actionType: 'FACTORY_RESET',
+      title: 'Fabrika Ayarlarına Dönme Onayı',
+      reasonDetail: 'FABRİKA AYARLARINA DÖNME (Tüm Firmalar, Faturalar ve Veriler Sıfırlanacak)'
+    });
   };
 
   const handleClearTransactions = () => {
-    window.focus();
-    if(!window.confirm("⚠️ SADECE CARİ HAREKETLER SİLİNECEK!")) return;
-    db.clearAllTransactions();
-    alert("Cari hareketler temizlendi. Sayfa yenileniyor.");
-    window.location.reload();
+    setDangerOtpModal({
+      actionType: 'CLEAR_TRANSACTIONS',
+      title: 'Cari Hareketleri Silme Onayı',
+      reasonDetail: 'VERİ SİLME (Tüm Cari Hareketler Temizlenecek)'
+    });
   };
 
   return (
@@ -917,6 +941,7 @@ const Settings = () => {
                   onClick={() => {
                     setAddUserError('');
                     setAddUsername('');
+                    setAddPhone('');
                     setAddPassword('');
                     setAddPasswordConfirm('');
                     setAddRole('user');
@@ -984,6 +1009,16 @@ const Settings = () => {
                               }`}>
                                 {isAdmin ? 'Yönetici' : 'Kullanıcı'}
                               </span>
+
+                              {user.phone ? (
+                                <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
+                                  📱 {user.phone}
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  ⚠️ Tel Eksik
+                                </span>
+                              )}
 
                               <span className={`px-2 py-0.5 rounded text-[10px] font-semibold flex items-center gap-1 ${
                                 user.twoFactorEnabled
@@ -1746,6 +1781,21 @@ const Settings = () => {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  WhatsApp Telefon Numarası <span className="text-rose-400">*</span>
+                  <span className="text-[10px] text-emerald-400 font-normal ml-1.5">(Giriş onay kodu bu numaraya gider)</span>
+                </label>
+                <input
+                  type="tel"
+                  required
+                  value={addPhone}
+                  onChange={(e) => setAddPhone(e.target.value)}
+                  placeholder="05XX XXX XX XX"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white text-sm font-mono outline-none focus:border-emerald-500 transition-colors"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                   Şifre <span className="text-rose-400">*</span>
                 </label>
                 <input
@@ -1880,6 +1930,21 @@ const Settings = () => {
                   value={editUsername}
                   onChange={(e) => setEditUsername(e.target.value)}
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white text-sm outline-none focus:border-blue-500 transition-colors"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  WhatsApp Telefon Numarası <span className="text-rose-400">*</span>
+                  <span className="text-[10px] text-emerald-400 font-normal ml-1.5">(Giriş onay kodu zorunlu)</span>
+                </label>
+                <input
+                  type="tel"
+                  required
+                  value={editPhone}
+                  onChange={(e) => setEditPhone(e.target.value)}
+                  placeholder="05XX XXX XX XX"
+                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white text-sm font-mono outline-none focus:border-emerald-500 transition-colors"
                 />
               </div>
 
@@ -2194,6 +2259,27 @@ const Settings = () => {
             </form>
           </div>
         </div>
+      )}
+
+      {dangerOtpModal && (
+        <ActionOtpModal
+          isOpen={true}
+          actionType={dangerOtpModal.actionType}
+          title={dangerOtpModal.title}
+          reasonDetail={dangerOtpModal.reasonDetail}
+          onClose={() => setDangerOtpModal(null)}
+          onVerified={async (otpProofToken) => {
+            if (dangerOtpModal.actionType === 'FACTORY_RESET') {
+              await db.factoryResetWithOtp(otpProofToken);
+              alert('Tüm veriler yetkili onayı ile sıfırlandı. Uygulama yeniden başlatılıyor.');
+              window.location.reload();
+            } else {
+              await db.clearTransactionsWithOtp(otpProofToken);
+              alert('Tüm cari hareketler yetkili onayı ile temizlendi. Sayfa yenileniyor.');
+              window.location.reload();
+            }
+          }}
+        />
       )}
 
     </div>

@@ -734,7 +734,7 @@ export const db = {
     return await res.json();
   },
 
-  createUser: async (userData: { username: string; password: string; role: 'admin' | 'user'; twoFactorEnabled?: boolean }): Promise<any> => {
+  createUser: async (userData: { username: string; password: string; role: 'admin' | 'user'; phone: string; twoFactorEnabled?: boolean }): Promise<any> => {
     const res = await fetchWithAuth('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -745,7 +745,7 @@ export const db = {
     return data;
   },
 
-  updateUser: async (id: number | string, userData: { username?: string; password?: string; role?: 'admin' | 'user'; twoFactorEnabled?: boolean }): Promise<any> => {
+  updateUser: async (id: number | string, userData: { username?: string; password?: string; role?: 'admin' | 'user'; phone?: string; twoFactorEnabled?: boolean }): Promise<any> => {
     const res = await fetchWithAuth(`/api/users/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -753,6 +753,68 @@ export const db = {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Kullanıcı güncellenemedi.');
+    return data;
+  },
+
+  resendLoginWaOtp: async (tempToken: string): Promise<{ success: boolean; maskedPhone?: string; message?: string }> => {
+    const res = await fetch('/api/login/resend-wa-otp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tempToken })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Onay kodu tekrar gönderilemedi.');
+    return data;
+  },
+
+  requestActionOtp: async (actionType: 'FACTORY_RESET' | 'CLEAR_TRANSACTIONS' | 'DELETE_DATA', reasonDetail: string): Promise<{ success: boolean; actionId: string; maskedPhone: string; message: string }> => {
+    const res = await fetchWithAuth('/api/security/request-action-otp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actionType, reasonDetail })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Yetkili onay kodu gönderilemedi.');
+    return data;
+  },
+
+  verifyActionOtp: async (actionId: string, code: string, actionType: 'FACTORY_RESET' | 'CLEAR_TRANSACTIONS' | 'DELETE_DATA'): Promise<{ success: boolean; otpProofToken: string }> => {
+    const res = await fetchWithAuth('/api/security/verify-action-otp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actionId, code, actionType })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Onay kodu doğrulanamadı.');
+    return data;
+  },
+
+  factoryResetWithOtp: async (otpProofToken: string): Promise<{ success: boolean; message?: string }> => {
+    const res = await fetchWithAuth('/api/system/factory-reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ otpProofToken })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Fabrika ayarlarına dönülemedi.');
+    localStorage.removeItem(STORAGE_KEYS.FIRMS);
+    localStorage.removeItem(STORAGE_KEYS.TRANSACTIONS);
+    localStorage.removeItem(STORAGE_KEYS.PREPARATION);
+    localStorage.removeItem(STORAGE_KEYS.EXPENSES);
+    localStorage.removeItem(STORAGE_KEYS.EXTERNAL_HEALTH);
+    notifyListeners();
+    return data;
+  },
+
+  clearTransactionsWithOtp: async (otpProofToken: string): Promise<{ success: boolean; message?: string }> => {
+    const res = await fetchWithAuth('/api/system/clear-transactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ otpProofToken })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Cari hareketler temizlenemedi.');
+    setStorage(STORAGE_KEYS.TRANSACTIONS, []);
     return data;
   },
 

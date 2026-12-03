@@ -174,6 +174,7 @@ export interface AppUser {
   id: number | string;
   username: string;
   role: 'admin' | 'user';
+  phone?: string;
   twoFactorEnabled?: boolean;
   createdAt?: string;
   updatedAt?: string;

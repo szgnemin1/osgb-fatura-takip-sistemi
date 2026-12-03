@@ -4,6 +4,7 @@ import { useLocation } from 'react-router-dom';
 import { db } from '../services/db';
 import { Firm, Transaction, TransactionType, InvoiceType } from '../types';
 import { exporter } from '../services/exporter';
+import { ActionOtpModal } from '../components/ActionOtpModal';
 import { FileText, Search, PlusCircle, ArrowDownLeft, ArrowUpRight, Building2, Download, Table, ArrowLeft, Wallet, ChevronRight, MinusCircle, Pencil, Trash2, CheckCircle2, Clock, FileCheck, AlertCircle } from 'lucide-react';
 
 const FirmDetails = () => {
@@ -15,6 +16,7 @@ const FirmDetails = () => {
   
   // Modal States
   const [activeModal, setActiveModal] = useState<'PAYMENT' | 'DEBT' | 'CHEQUE' | null>(null);
+  const [deleteTxOtpTarget, setDeleteTxOtpTarget] = useState<{ id: string; reasonDetail: string } | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null); // Düzenlenen işlem ID
   const [amount, setAmount] = useState('');
   const [transDate, setTransDate] = useState('');
@@ -163,12 +165,13 @@ const FirmDetails = () => {
   };
 
   const handleDeleteTransaction = (id: string) => {
-      if(window.confirm("Bu cari hareketi silmek istediğinize emin misiniz?")) {
-          db.deleteTransaction(id);
-          // State'i güncellemek için editingId trigger'ını kullanabiliriz veya transaction listesini tekrar çekebiliriz
-          // Ancak useEffect dependency array'e transaction değişikliğini eklemedik, manuel filtreleme yapalım:
-          setTransactions(prev => prev.filter(t => t.id !== id));
-      }
+      const tx = transactions.find(t => t.id === id);
+      const firmName = firms.find(f => f.id === selectedFirmId)?.name || 'Cari Firma';
+      const amt = tx ? (tx.debt || tx.credit || 0).toLocaleString('tr-TR') + ' TL' : '';
+      setDeleteTxOtpTarget({
+          id,
+          reasonDetail: `Cari Hareket Silme: ${firmName}${amt ? ' - ' + amt : ''}`
+      });
   };
 
   const exportSingleFirm = () => {
@@ -940,6 +943,19 @@ const FirmDetails = () => {
             </form>
           </div>
         </div>
+      )}
+      {deleteTxOtpTarget && (
+        <ActionOtpModal
+          isOpen={true}
+          actionType="DELETE_DATA"
+          title="Cari Hareket Silme Yetkili Onayı"
+          reasonDetail={deleteTxOtpTarget.reasonDetail}
+          onClose={() => setDeleteTxOtpTarget(null)}
+          onVerified={() => {
+            db.deleteTransaction(deleteTxOtpTarget.id);
+            setTransactions(prev => prev.filter(t => t.id !== deleteTxOtpTarget.id));
+          }}
+        />
       )}
     </div>
   );
