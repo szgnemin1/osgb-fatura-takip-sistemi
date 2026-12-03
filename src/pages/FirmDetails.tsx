@@ -819,7 +819,15 @@ const FirmDetails = () => {
                   ? (activeModal === 'PAYMENT' ? 'Tahsilatı Düzenle' : activeModal === 'CHEQUE' ? 'Çeki Düzenle' : 'Borcu Düzenle') 
                   : (activeModal === 'PAYMENT' ? 'Tahsilat Ekle' : activeModal === 'CHEQUE' ? 'Çek Tahsilatı Ekle' : 'Borç Ekle')}
             </h3>
-            <p className="text-xs text-slate-400 mb-6">
+            {selectedFirm && (
+              <div className="mt-2 mb-3 px-3 py-2 rounded-lg bg-slate-900/90 border border-slate-700 flex items-center gap-2">
+                <Building2 className="w-4 h-4 text-blue-400 shrink-0" />
+                <span className="text-xs font-bold text-white truncate" title={selectedFirm.name}>
+                  {selectedFirm.name}
+                </span>
+              </div>
+            )}
+            <p className="text-xs text-slate-400 mb-5">
                 {activeModal === 'PAYMENT' 
                   ? 'Kasaya/Bankaya giren tutarı işleyin.' 
                   : activeModal === 'CHEQUE'
