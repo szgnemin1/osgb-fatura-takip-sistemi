@@ -3394,8 +3394,27 @@ let wa405RetryCount = 0;
 let waCachedVersion = null;
 let waCachedVersionAt = 0;
 
-const waAuthDir = path.join(dbDir, 'whatsapp_auth');
+const waAuthDir = process.env.WA_AUTH_DIR
+    ? path.resolve(process.env.WA_AUTH_DIR)
+    : path.join(dbDir, 'whatsapp_auth');
 if (!fs.existsSync(waAuthDir)) fs.mkdirSync(waAuthDir, { recursive: true });
+
+// Güncelleme / yeniden başlatma sırasında soketi logout etmeden temiz kapat (oturum korunur)
+function gracefulCloseWhatsApp() {
+    clearWaReconnectTimer();
+    isExplicitlyClosingWa = true;
+    if (waSocket) {
+        try {
+            waSocket.ev.removeAllListeners('connection.update');
+            waSocket.ev.removeAllListeners('creds.update');
+            waSocket.ev.removeAllListeners('messages.upsert');
+            waSocket.end(undefined);
+        } catch (_) {}
+        waSocket = null;
+    }
+}
+process.on('SIGINT', () => { gracefulCloseWhatsApp(); process.exit(0); });
+process.on('SIGTERM', () => { gracefulCloseWhatsApp(); process.exit(0); });
 
 function clearWaReconnectTimer() {
     if (waReconnectTimer) {
@@ -3535,15 +3554,14 @@ async function initWhatsApp() {
             }
         }
 
-        // Bozuk JSON veya kilitli auth durumunda otomatik onarım
+        // Kilitli dosya durumunda oturumu SİLMEDEN güvenli bekleme ve yeniden deneme
         let authState;
         try {
             authState = await useMultiFileAuthState(waAuthDir);
         } catch (authErr) {
-            console.error('[WhatsApp] Auth dosyaları bozulmuş olabilir, temizlenip sıfırlanıyor:', authErr.message);
-            try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch (_) {}
-            fs.mkdirSync(waAuthDir, { recursive: true });
-            authState = await useMultiFileAuthState(waAuthDir);
+            console.error('[WhatsApp] Auth dosyaları okunamadı (silinmeyecek, 5sn sonra tekrar denenecek):', authErr.message);
+            scheduleWaReconnect(5000);
+            return;
         }
 
         const { state, saveCreds } = authState;
@@ -3593,7 +3611,10 @@ async function initWhatsApp() {
                 }
 
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
-                const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== DisconnectReason.badSession;
+                // YALNIZCA kullanıcı telefondan gerçekten çıkış yaptığında (401 loggedOut) oturumu sıfırla.
+                // Güncelleme / restart sırasında oluşabilen 500 (badSession) veya 440 (connectionReplaced) durumlarında oturumu SİLME, yeniden bağlan!
+                const isExplicitLogout = statusCode === DisconnectReason.loggedOut;
+                const shouldReconnect = !isExplicitLogout;
                 console.log('[WhatsApp] Bağlantı kapandı, kod:', statusCode, 'Yeniden bağlanma:', shouldReconnect);
 
                 if (shouldReconnect) {
@@ -3623,9 +3644,13 @@ async function initWhatsApp() {
                         return;
                     }
 
-                    const delay = statusCode === DisconnectReason.restartRequired ? 1000 : 5000;
+                    // 440 (connectionReplaced) veya 500 (badSession) geçici çakışmalarda biraz daha sakin (8sn) bekle
+                    const delay = statusCode === DisconnectReason.restartRequired
+                        ? 1000
+                        : (statusCode === 440 || statusCode === DisconnectReason.badSession ? 8000 : 5000);
                     scheduleWaReconnect(delay);
                 } else {
+                    console.log('[WhatsApp] Telefondan çıkış yapıldı (401). Oturum dosyaları temizleniyor.');
                     waQrCode = null;
                     waUserPhone = null;
                     waUnauthTimeoutCount = 0;
