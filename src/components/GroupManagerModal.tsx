@@ -41,6 +41,15 @@ export const GroupManagerModal: React.FC<GroupManagerModalProps> = ({
   }, [isOpen]);
 
   useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  useEffect(() => {
     if (activeGroup) {
       const ids = new Set(firms.filter(f => f.group === activeGroup).map(f => f.id));
       setAssignedFirmIds(ids);

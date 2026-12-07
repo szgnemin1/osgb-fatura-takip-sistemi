@@ -5,7 +5,7 @@ import { db } from '../services/db';
 import { Firm, Transaction, TransactionType, InvoiceType } from '../types';
 import { exporter } from '../services/exporter';
 import { ActionOtpModal } from '../components/ActionOtpModal';
-import { FileText, Search, PlusCircle, ArrowDownLeft, ArrowUpRight, Building2, Download, Table, ArrowLeft, Wallet, ChevronRight, MinusCircle, Pencil, Trash2, CheckCircle2, Clock, FileCheck, AlertCircle } from 'lucide-react';
+import { FileText, Search, PlusCircle, ArrowDownLeft, ArrowUpRight, Building2, Download, Table, ArrowLeft, Wallet, ChevronRight, MinusCircle, Pencil, Trash2, CheckCircle2, Clock, FileCheck, AlertCircle, X } from 'lucide-react';
 
 const FirmDetails = () => {
   const location = useLocation();
@@ -91,16 +91,40 @@ const FirmDetails = () => {
     }
   };
 
+  useEffect(() => {
+    if (!activeModal) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setActiveModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeModal]);
+
   const handleSaveTransaction = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedFirmId || !amount || !transDate) return;
-    if (activeModal === 'CHEQUE' && !dueDate) {
-      alert("Lütfen çekin vade tarihini giriniz.");
+    const numAmount = Number(amount);
+    if (!Number.isFinite(numAmount) || numAmount <= 0 || numAmount > 100000000) {
+      alert("Lütfen 0'dan büyük geçerli bir tutar giriniz.");
       return;
     }
-
     const dateObj = new Date(transDate);
-    const numAmount = Number(amount);
+    if (isNaN(dateObj.getTime()) || dateObj.getFullYear() < 2000 || dateObj.getFullYear() > 2040) {
+      alert("Lütfen 2000–2040 arasında geçerli bir işlem tarihi giriniz.");
+      return;
+    }
+    if (activeModal === 'CHEQUE') {
+      if (!dueDate) {
+        alert("Lütfen çekin vade tarihini giriniz.");
+        return;
+      }
+      const dueObj = new Date(dueDate);
+      if (isNaN(dueObj.getTime()) || dueObj.getFullYear() < 2000 || dueObj.getFullYear() > 2040) {
+        alert("Lütfen 2000–2040 arasında geçerli bir vade tarihi giriniz.");
+        return;
+      }
+    }
+
     const todayStr = new Date().toISOString().split('T')[0];
 
     if (editingId) {
@@ -811,8 +835,8 @@ const FirmDetails = () => {
       {/* Generic Modal (Debt or Payment) */}
       {activeModal && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-in fade-in duration-200">
-          <div className="bg-slate-800 border border-slate-700 p-6 rounded-xl shadow-2xl w-full max-w-sm animate-in zoom-in-95 duration-200 relative">
-            <button onClick={() => setActiveModal(null)} className="absolute top-4 right-4 text-slate-500 hover:text-white"><ArrowLeft className="w-5 h-5 rotate-180" /></button>
+          <div className="bg-slate-800 border border-slate-700 p-6 rounded-xl shadow-2xl w-full max-w-sm max-h-[90vh] overflow-y-auto animate-in zoom-in-95 duration-200 relative">
+            <button onClick={() => setActiveModal(null)} className="absolute top-4 right-4 text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
             
             <h3 className={`text-xl font-bold mb-1 ${activeModal === 'PAYMENT' ? 'text-emerald-400' : activeModal === 'CHEQUE' ? 'text-purple-400' : 'text-rose-400'}`}>
                 {editingId 

@@ -943,7 +943,7 @@ export const Reconciliation: React.FC = () => {
               <button
                 key={qKey}
                 type="button"
-                onClick={() => selectQuarter(qKey)}
+                onClick={() => handleSelectQuarter(qKey)}
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
                   selectedQuarterKey === qKey
                     ? 'bg-blue-600 text-white shadow-sm'

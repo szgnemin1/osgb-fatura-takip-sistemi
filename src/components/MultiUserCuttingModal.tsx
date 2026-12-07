@@ -57,7 +57,10 @@ export const MultiUserCuttingModal: React.FC<MultiUserCuttingModalProps> = ({
   const fetchActiveBatch = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/batches/active');
+      const token = localStorage.getItem('auth_token');
+      const res = await fetch('/api/batches/active', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
       if (res.ok) {
         const json: ActiveBatchResponse = await res.json();
         setActiveBatch(json);

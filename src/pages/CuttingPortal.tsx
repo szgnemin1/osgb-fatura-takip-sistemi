@@ -345,7 +345,7 @@ export const CuttingPortal: React.FC = () => {
   const pendingInvoices = useMemo(() => {
     return allInvoices
       .filter(inv => inv.status === 'PENDING')
-      .sort((a, b) => a.firmName.localeCompare(b.firmName, 'tr'));
+      .sort((a, b) => String(a.firmName ?? '').localeCompare(String(b.firmName ?? ''), 'tr'));
   }, [allInvoices]);
 
   const approvedInvoices = useMemo(() => {

@@ -125,6 +125,7 @@ export interface PreparationItem {
   extraItemAmount: number;
   addYearlyFee?: boolean;
   externalHealthRecordIds?: string[];
+  manualExtraOverride?: boolean;
 }
 
 export interface GlobalSettings {

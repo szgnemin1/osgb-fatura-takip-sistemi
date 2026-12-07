@@ -42,6 +42,8 @@ const Quotes = () => {
   const [bulkRoundType, setBulkRoundType] = useState<'round' | 'ceil10' | 'ceil50' | 'none'>('round');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
   const [groups, setGroups] = useState<string[]>([]);
+  const [quotePage, setQuotePage] = useState<number>(1);
+  const QUOTE_PAGE_SIZE = 50;
 
   // WhatsApp / E-Posta Gönderim Modalı State'leri
   const [sendModalFirm, setSendModalFirm] = useState<Firm | null>(null);
@@ -121,7 +123,19 @@ const Quotes = () => {
     div.style.lineHeight = '1.5';
     div.style.zIndex = '-1000'; // Arkada kalmasını sağlar
     div.style.pointerEvents = 'none';
-    div.innerHTML = html;
+    // XSS koruması: script, iframe, object, svg ve olay (on*) niteliklerini temizle
+    const parsedDoc = new DOMParser().parseFromString(html, 'text/html');
+    parsedDoc.querySelectorAll('script, iframe, object, embed, svg, style, link, meta').forEach(el => el.remove());
+    parsedDoc.querySelectorAll('*').forEach(el => {
+      Array.from(el.attributes).forEach(attr => {
+        const attrName = attr.name.toLowerCase();
+        const attrVal = String(attr.value || '').trim().toLowerCase();
+        if (attrName.startsWith('on') || attrVal.startsWith('javascript:') || attrVal.startsWith('data:text/html')) {
+          el.removeAttribute(attr.name);
+        }
+      });
+    });
+    div.innerHTML = parsedDoc.body.innerHTML;
     document.body.appendChild(div);
     
     // Tarayıcının DOM'u tam render etmesi için bekliyoruz (blank image hatasını çözer)
@@ -147,13 +161,22 @@ const Quotes = () => {
     const { default: jsPDF } = await import('jspdf');
     await import('jspdf-autotable');
 
+    const escapeHtml = (str: string) =>
+      String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+    const safeFirmName = escapeHtml(quote.firmName);
     const processedIntro = introText
-      .replace(/{{FIRMA_ADI}}/g, quote.firmName)
+      .replace(/{{FIRMA_ADI}}/g, safeFirmName)
       .replace(/{{YIL}}/g, quoteYear.toString())
       .replace(/{{ESKI_YIL}}/g, (quoteYear - 1).toString());
       
     const processedFooter = footerText
-      .replace(/{{FIRMA_ADI}}/g, quote.firmName)
+      .replace(/{{FIRMA_ADI}}/g, safeFirmName)
       .replace(/{{YIL}}/g, quoteYear.toString())
       .replace(/{{ESKI_YIL}}/g, (quoteYear - 1).toString());
 
@@ -389,8 +412,8 @@ const Quotes = () => {
   // Toplu Zam Oranını Uygula (Tüm ücretlere belirtilen yüzdeyi işler)
   const handleApplyBulkRaise = () => {
     const percent = parseFloat(bulkRaisePercent);
-    if (isNaN(percent) || percent <= 0) {
-      alert("Lütfen geçerli bir zam oranı girin (Örn: 25 veya 40).");
+    if (isNaN(percent) || percent <= 0 || percent > 500) {
+      alert("Lütfen 1 ile 500 arasında geçerli bir zam oranı girin (Örn: 25 veya 40).");
       return;
     }
 
@@ -545,10 +568,17 @@ const Quotes = () => {
             <input 
               type="number"
               min="0"
+              max="500"
               placeholder="Oran (Örn: 35)"
               value={bulkRaisePercent}
-              onChange={(e) => setBulkRaisePercent(e.target.value)}
-              className="bg-transparent text-sm text-white font-bold w-24 outline-none placeholder:text-slate-500"
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === '') { setBulkRaisePercent(''); return; }
+                const n = Number(v);
+                if (!Number.isFinite(n) || n < 0) return;
+                setBulkRaisePercent(String(Math.min(500, n)));
+              }}
+              className="bg-transparent text-sm text-white font-bold w-32 outline-none placeholder:text-slate-500"
             />
             <span className="text-xs text-slate-400 font-semibold">%</span>
           </div>
@@ -678,7 +708,12 @@ const Quotes = () => {
                     </td>
                 </tr>
                 ) : (
-                filteredFirms.map(firm => {
+                filteredFirms
+                  .slice(
+                    (Math.min(quotePage, Math.max(1, Math.ceil(filteredFirms.length / QUOTE_PAGE_SIZE))) - 1) * QUOTE_PAGE_SIZE,
+                    Math.min(quotePage, Math.max(1, Math.ceil(filteredFirms.length / QUOTE_PAGE_SIZE))) * QUOTE_PAGE_SIZE
+                  )
+                  .map(firm => {
                     const q = quotes[firm.id];
                     if (!q) return null;
                     return (
@@ -783,6 +818,35 @@ const Quotes = () => {
             </tbody>
             </table>
         </div>
+        {filteredFirms.length > QUOTE_PAGE_SIZE && (() => {
+          const totalQuotePages = Math.max(1, Math.ceil(filteredFirms.length / QUOTE_PAGE_SIZE));
+          const safeQuotePage = Math.min(quotePage, totalQuotePages);
+          return (
+            <div className="flex items-center justify-between px-4 py-3 bg-slate-900/80 border-t border-slate-700 text-xs">
+              <span className="text-slate-400">
+                Toplam <b>{filteredFirms.length}</b> firma • Sayfa <b>{safeQuotePage}</b> / {totalQuotePages}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setQuotePage(p => Math.max(1, p - 1))}
+                  disabled={safeQuotePage <= 1}
+                  className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+                >
+                  Önceki
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuotePage(p => Math.min(totalQuotePages, p + 1))}
+                  disabled={safeQuotePage >= totalQuotePages}
+                  className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+                >
+                  Sonraki
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {isEditorOpen && (

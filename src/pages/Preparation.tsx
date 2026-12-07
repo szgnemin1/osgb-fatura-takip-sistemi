@@ -27,6 +27,10 @@ const Preparation = () => {
 
   const [firms, setFirms] = useState<Firm[]>([]);
   const [items, setItems] = useState<Record<string, PreparationItem>>({});
+  const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
+  const itemsRef = useRef<Record<string, PreparationItem>>({});
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isSelfSavingRef = useRef(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [globalSettings, setGlobalSettings] = useState<GlobalSettings | null>(null);
   
@@ -80,7 +84,32 @@ const Preparation = () => {
   });
   const [isSyncingSevkler, setIsSyncingSevkler] = useState(false);
 
+  const persistPrepItems = React.useCallback((nextItems: Record<string, PreparationItem>, immediate = false) => {
+    itemsRef.current = nextItems;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const doSave = () => {
+      isSelfSavingRef.current = true;
+      try {
+        db.savePreparationItems(Object.values(itemsRef.current));
+      } finally {
+        isSelfSavingRef.current = false;
+      }
+    };
+    if (immediate) {
+      doSave();
+    } else {
+      saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
+        doSave();
+      }, 300);
+    }
+  }, []);
+
   const loadData = React.useCallback(() => {
+    if (isSelfSavingRef.current) return;
     const allFirmsList = db.getFirms();
     const f = allFirmsList.filter(firm => !firm.isPassive);
     setFirms(f);
@@ -135,16 +164,22 @@ const Preparation = () => {
       const healthTotal = firmHealth.reduce((sum: number, h: any) => sum + (Number(h.amount) || 0), 0);
 
       const currentExtra = existing ? (Number(existing.extraItemAmount) || 0) : 0;
-      const effectiveExtra = healthTotal > 0 ? healthTotal : currentExtra;
+      const isManualOverride = Boolean(existing?.manualExtraOverride);
+      const effectiveExtra = isManualOverride ? currentExtra : (healthTotal > 0 ? healthTotal : currentExtra);
+      const existingCount = existing && existing.currentEmployeeCount !== undefined && Number.isFinite(Number(existing.currentEmployeeCount))
+        ? Math.max(0, Number(existing.currentEmployeeCount))
+        : (Number(firm.basePersonLimit) || 0);
 
       initialItems[firm.id] = { 
         firmId: firm.id, 
-        currentEmployeeCount: existing ? existing.currentEmployeeCount : (Number(firm.basePersonLimit) || 0), 
+        currentEmployeeCount: existingCount, 
         extraItemAmount: effectiveExtra, 
         addYearlyFee: existing ? existing.addYearlyFee : false,
-        externalHealthRecordIds: healthIds
+        externalHealthRecordIds: healthIds,
+        manualExtraOverride: isManualOverride
       };
     });
+    itemsRef.current = initialItems;
     setItems(initialItems);
   }, []);
 
@@ -153,7 +188,19 @@ const Preparation = () => {
     const unsubscribe = db.subscribe(() => {
         loadData();
     });
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        isSelfSavingRef.current = true;
+        try {
+          db.savePreparationItems(Object.values(itemsRef.current));
+        } finally {
+          isSelfSavingRef.current = false;
+        }
+      }
+    };
   }, [loadData]);
 
   // Eşleşmeyen Sevkleri Firma Bazında Grupla
@@ -245,6 +292,10 @@ const Preparation = () => {
 
   // Sevkleri Seçilen Tarih Aralığına Göre Senkronize Et
   const handleSyncSevkler = async () => {
+    if (tetkikStartDate && tetkikEndDate && tetkikStartDate > tetkikEndDate) {
+      alert('Başlangıç tarihi bitiş tarihinden büyük olamaz.');
+      return;
+    }
     setIsSyncingSevkler(true);
     try {
       const token = localStorage.getItem('auth_token');
@@ -345,26 +396,96 @@ const Preparation = () => {
   };
 
   const handleUpdate = (firmId: string, field: keyof PreparationItem, value: any) => {
-    setItems(prev => { 
-      const updated = {
-        ...prev, 
-        [firmId]: { 
-          ...(prev[firmId] || { firmId, currentEmployeeCount: 0, extraItemAmount: 0 }), 
-          [field]: typeof value === 'boolean' ? value : Number(value) 
-        } 
+    const prev = itemsRef.current;
+    const baseItem = prev[firmId] || { firmId, currentEmployeeCount: 0, extraItemAmount: 0 };
+    const nextValue = typeof value === 'boolean' ? value : (Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0);
+    const updated: Record<string, PreparationItem> = {
+      ...prev,
+      [firmId]: {
+        ...baseItem,
+        [field]: nextValue,
+        ...(field === 'extraItemAmount' ? { manualExtraOverride: true } : {})
+      }
+    };
+    setItems(updated);
+    persistPrepItems(updated, false);
+  };
+
+  const handleNumericInputChange = (firmId: string, field: 'currentEmployeeCount' | 'extraItemAmount', rawValue: string) => {
+    // Negatif girişi sessizce pozitife çevirme; doğrudan reddet
+    if (rawValue.includes('-')) return;
+
+    const key = `${firmId}_${field}`;
+    let sanitized = '';
+    if (field === 'currentEmployeeCount') {
+      // Ondalık ayracı varsa sadece tam sayı kısmını al (12,34 -> 12, 1234 olmasın)
+      const intPart = rawValue.split(/[.,]/)[0].replace(/[^0-9]/g, '');
+      sanitized = intPart.slice(0, 6); // Max 999.999
+    } else {
+      // Ekstra tutar: en fazla tek ondalık ayracı ve en fazla 10.000.000 TL
+      const cleaned = rawValue.replace(/[^0-9.,]/g, '');
+      const parts = cleaned.split(/[.,]/);
+      if (parts.length > 1) {
+        const sep = cleaned.includes(',') ? ',' : '.';
+        sanitized = `${parts[0].slice(0, 8)}${sep}${parts.slice(1).join('').slice(0, 2)}`;
+      } else {
+        sanitized = cleaned.slice(0, 8);
+      }
+    }
+
+    setDraftInputs(prev => ({ ...prev, [key]: sanitized }));
+
+    if (sanitized === '' || sanitized === '.' || sanitized === ',') {
+      const prev = itemsRef.current;
+      const baseItem = prev[firmId] || { firmId, currentEmployeeCount: 0, extraItemAmount: 0 };
+      const updated: Record<string, PreparationItem> = {
+        ...prev,
+        [firmId]: {
+          ...baseItem,
+          [field]: 0,
+          ...(field === 'extraItemAmount' ? { manualExtraOverride: true } : {})
+        }
       };
-      db.savePreparationItems(Object.values(updated));
-      return updated;
+      setItems(updated);
+      persistPrepItems(updated, true);
+      return;
+    }
+
+    const normalized = sanitized.replace(',', '.');
+    const maxVal = field === 'currentEmployeeCount' ? 100000 : 10000000;
+    const rawParsed = field === 'currentEmployeeCount' ? parseInt(normalized, 10) : parseFloat(normalized);
+    if (Number.isFinite(rawParsed) && rawParsed >= 0) {
+      const clamped = Math.min(rawParsed, maxVal);
+      if (clamped !== rawParsed) {
+        setDraftInputs(prev => ({ ...prev, [key]: String(clamped) }));
+      }
+      handleUpdate(firmId, field, clamped);
+    }
+  };
+
+  const handleNumericInputBlur = (firmId: string, field: 'currentEmployeeCount' | 'extraItemAmount') => {
+    const key = `${firmId}_${field}`;
+    setDraftInputs(prev => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
     });
+    persistPrepItems(itemsRef.current, true);
   };
 
   // --- YARDIMCI: TEKİL FİRMA FİYAT HESAPLAMA ---
   // Bu fonksiyon, verilen firmanın KENDİ ayarlarını kullanarak o firmanın tutarını hesaplar.
   const calculateIndividualFirmPrice = (targetFirm: Firm, employeeCount: number) => {
+      const count = Number(employeeCount);
+      // Çalışan sayısı 0 veya negatifse OSGB hizmet bedeli 0 TL'dir (taban ücret yansıtılmaz)
+      if (!Number.isFinite(count) || count <= 0) {
+          return 0;
+      }
+
       let price = Number(targetFirm.baseFee);
       const limit = Number(targetFirm.basePersonLimit);
       const extraFee = Number(targetFirm.extraPersonFee);
-      const count = Number(employeeCount);
 
       // 1. KADEMELİ MODEL (TIERED)
       if (targetFirm.pricingModel === PricingModel.TIERED && Array.isArray(targetFirm.tiers) && targetFirm.tiers.length > 0) {
@@ -411,28 +532,36 @@ const Preparation = () => {
 
   // --- ANA HESAPLAMA MOTORU ---
   const calculateFinancials = (firm: Firm, item: PreparationItem | undefined) => {
-      // 1. Eğer bu firma bir ŞUBE ise (Parent ID varsa), hesaplama yapma (0 döndür).
-      if (firm.parentFirmId) {
+      // 1. Eğer bu firma aktif bir ANA FİRMAYA bağlı ŞUBE ise, hesaplama ana firmada yapılır.
+      const hasActiveParent = Boolean(firm.parentFirmId && firms.some(p => p.id === firm.parentFirmId));
+      if (hasActiveParent) {
           return { grandTotal: 0, netExpertShare: 0, netDoctorShare: 0, netHealthShare: 0, contractPrice: 0, isBranch: true };
       }
 
-      // 2. Eğer bu firma ANA FİRMA ise:
-      // a) Kendi fiyatını hesapla
-      const parentCount = Number(item?.currentEmployeeCount ?? firm.basePersonLimit);
+      // 2. Eğer bu firma ANA FİRMA (veya ana firması pasif/yok olan bağımsız şube) ise:
+      // a) Kendi fiyatını hesapla (çalışan sayısı 0 ise kendi hizmet bedeli 0 olur)
+      const parentCount = Math.max(0, Number(item?.currentEmployeeCount ?? firm.basePersonLimit) || 0);
       let totalContractPrice = calculateIndividualFirmPrice(firm, parentCount);
-      let totalExtraAmount = Number(item?.extraItemAmount ?? 0);
+      let totalExtraAmount = Math.max(0, Number(item?.extraItemAmount ?? 0) || 0);
       let totalPoolEmployeeCount = parentCount;
 
       // b) Kendine bağlı çocukları bul, onların fiyatını hesapla ve toplama ekle
       const children = firms.filter(f => f.parentFirmId === firm.id);
+      let activeChildCount = 0;
+      const activeChildNames: string[] = [];
       
       children.forEach(child => {
           const childItem = items[child.id];
-          const childCount = Number(childItem?.currentEmployeeCount ?? child.basePersonLimit);
-          const childExtra = Number(childItem?.extraItemAmount ?? 0);
+          const childCount = Math.max(0, Number(childItem?.currentEmployeeCount ?? child.basePersonLimit) || 0);
+          const childExtra = Math.max(0, Number(childItem?.extraItemAmount ?? 0) || 0);
 
-          // Şubenin kendi parametrelerine göre hesaplanmış fiyatı
+          // Şubenin kendi parametrelerine göre hesaplanmış fiyatı (0 çalışanda 0 TL döner)
           const childPrice = calculateIndividualFirmPrice(child, childCount);
+
+          if (childPrice > 0 || childExtra > 0) {
+              activeChildCount++;
+              activeChildNames.push(child.name);
+          }
 
           totalContractPrice += childPrice || 0;
           totalExtraAmount += childExtra || 0;
@@ -497,7 +626,11 @@ const Preparation = () => {
           isBranch: false,
           poolDetails: {
               totalCount: totalPoolEmployeeCount,
-              childCount: children.length
+              childCount: children.length,
+              parentCount,
+              activeChildCount,
+              activeChildNames,
+              onlyBranchesBilled: parentCount <= 0 && activeChildCount > 0
           }
       };
   };
@@ -686,7 +819,7 @@ const Preparation = () => {
 
                 // İSG Katip Tarzı Excel
                 const rawName = String(row[nameColIdx] || "").trim();
-                const rawCountStr = String(row[countColIdx] || "").replace(/[^0-9]/g, '');
+                const rawCountStr = String(row[countColIdx] ?? "").replace(/[^0-9]/g, '');
                 const rawCount = Number(rawCountStr);
                 const rawDanger = dangerColIdx !== -1 ? String(row[dangerColIdx] || "").trim() : "";
                 const rawSgk = sgkColIdx !== -1 ? String(row[sgkColIdx] || "").trim() : "";
@@ -763,19 +896,37 @@ const Preparation = () => {
                 });
             }
 
-            // State Güncelleme (Ezme İşlemi)
-            setItems(prev => {
-                const newItems = { ...prev };
-                Object.keys(updates).forEach(id => {
-                    newItems[id] = {
-                        ...(newItems[id] || { firmId: id, currentEmployeeCount: 0, extraItemAmount: 0 }),
-                        currentEmployeeCount: updates[id],
-                        ...(extraUpdates[id] !== undefined ? { extraItemAmount: extraUpdates[id] } : {})
-                    };
-                });
-                db.savePreparationItems(Object.values(newItems));
-                return newItems;
+            // Eğer Excel'de alt şube varsa ama ana şube Excel'de hiç gelmediyse:
+            // Ana şubenin çalışan sayısını 0 yap (ana şube faturalaştırılmasın), sadece alt şubenin faturalaştırılabilmesi için ana firmayı listeye ekle.
+            const parentIdsToAdd: string[] = [];
+            newUploadedIds.forEach(id => {
+                const matched = allFirmsNow.find(f => f.id === id);
+                if (matched && matched.parentFirmId) {
+                    const parentFirm = allFirmsNow.find(f => f.id === matched.parentFirmId && !f.isPassive);
+                    if (parentFirm) {
+                        if (updates[parentFirm.id] === undefined) {
+                            updates[parentFirm.id] = 0;
+                        }
+                        if (!newUploadedIds.includes(parentFirm.id) && !parentIdsToAdd.includes(parentFirm.id)) {
+                            parentIdsToAdd.push(parentFirm.id);
+                        }
+                    }
+                }
             });
+            parentIdsToAdd.forEach(pid => newUploadedIds.push(pid));
+
+            // State Güncelleme (Ezme İşlemi)
+            const nextItems: Record<string, PreparationItem> = { ...itemsRef.current };
+            Object.keys(updates).forEach(id => {
+                nextItems[id] = {
+                    ...(nextItems[id] || { firmId: id, currentEmployeeCount: 0, extraItemAmount: 0 }),
+                    currentEmployeeCount: updates[id],
+                    ...(extraUpdates[id] !== undefined ? { extraItemAmount: extraUpdates[id], manualExtraOverride: true } : {})
+                };
+            });
+            setDraftInputs({});
+            setItems(nextItems);
+            persistPrepItems(nextItems, true);
             setUploadedFirmIds(newUploadedIds);
 
             // Pasif firma uyarıları varsa modalı aç
@@ -865,19 +1016,17 @@ const Preparation = () => {
       }
 
       if (Object.keys(newUpdates).length > 0) {
-        setItems(prev => {
-          const updated = { ...prev };
-          Object.keys(newUpdates).forEach(id => {
-            updated[id] = {
-              ...(updated[id] || { firmId: id, currentEmployeeCount: 0, extraItemAmount: 0 }),
-              currentEmployeeCount: newUpdates[id]
-            };
-          });
-          db.savePreparationItems(Object.values(updated));
-          return updated;
+        const updated = { ...itemsRef.current };
+        Object.keys(newUpdates).forEach(id => {
+          updated[id] = {
+            ...(updated[id] || { firmId: id, currentEmployeeCount: 0, extraItemAmount: 0 }),
+            currentEmployeeCount: newUpdates[id]
+          };
         });
+        setItems(updated);
+        persistPrepItems(updated, true);
         setUploadedFirmIds(newUploads);
-        setFirms(db.getFirms());
+        setFirms(db.getFirms().filter(firm => !firm.isPassive));
       }
 
       setShowUnmatchedModal(false);
@@ -925,7 +1074,9 @@ const Preparation = () => {
     }
 
     // Eğer havuz ise açıklamaya not düş
-    if (financials.poolDetails && financials.poolDetails.childCount > 0) {
+    if (financials.poolDetails?.onlyBranchesBilled) {
+        description += ` (Sadece Alt Şube: ${financials.poolDetails.activeChildNames.join(', ')} - ${financials.poolDetails.totalCount} Kişi)`;
+    } else if (financials.poolDetails && financials.poolDetails.childCount > 0) {
         description += ` (Havuz Toplam: ${financials.poolDetails.totalCount} Kişi)`;
     }
 
@@ -966,27 +1117,26 @@ const Preparation = () => {
         db.markExternalHealthServicesAsBilled(allExtIds);
         
         // Ana firma ve bağlı şubelerin ekstra tutarını sıfırla
-        setItems(prev => {
-            const updated = { ...prev };
-            updated[firm.id] = { ...(updated[firm.id] || item), extraItemAmount: 0, externalHealthRecordIds: [] };
-            children.forEach(c => {
-                if (updated[c.id]) {
-                    updated[c.id] = { ...updated[c.id], extraItemAmount: 0, externalHealthRecordIds: [] };
-                }
-            });
-            db.savePreparationItems(Object.values(updated));
-            return updated;
+        const updated = { ...itemsRef.current };
+        updated[firm.id] = { ...(updated[firm.id] || item), extraItemAmount: 0, externalHealthRecordIds: [], manualExtraOverride: false };
+        children.forEach(c => {
+            if (updated[c.id]) {
+                updated[c.id] = { ...updated[c.id], extraItemAmount: 0, externalHealthRecordIds: [], manualExtraOverride: false };
+            }
         });
+        setItems(updated);
+        persistPrepItems(updated, true);
     }
 
     return true;
   };
 
   const handleInvoiceSingle = async (firmId: string) => {
+      persistPrepItems(itemsRef.current, true);
       const firm = firms.find(f => f.id === firmId);
       if (!firm) return;
       
-      const item = items[firmId] || { firmId, currentEmployeeCount: firm.basePersonLimit, extraItemAmount: 0 };
+      const item = itemsRef.current[firmId] || items[firmId] || { firmId, currentEmployeeCount: firm.basePersonLimit, extraItemAmount: 0 };
       const financials = calculateFinancials(firm, item);
 
       if (financials.isBranch) return alert("Bu bir şube firmasıdır. Fatura Ana Firma üzerinden kesilmelidir.");
@@ -1000,6 +1150,7 @@ const Preparation = () => {
   };
 
   const handleInvoiceAll = async () => {
+      persistPrepItems(itemsRef.current, true);
       const targetFirms = filteredFirms;
       if (targetFirms.length === 0) return alert("Listede (veya seçili grupta) faturalaştırılacak firma yok.");
       
@@ -1046,7 +1197,9 @@ const Preparation = () => {
                   description = `İşyeri Hekimliği Hizmeti - ${date.toLocaleString('tr-TR', { month: 'long' })} ${date.getFullYear()}`;
               }
 
-              if (financials.poolDetails && financials.poolDetails.childCount > 0) {
+              if (financials.poolDetails?.onlyBranchesBilled) {
+                  description += ` (Sadece Alt Şube: ${financials.poolDetails.activeChildNames.join(', ')} - ${financials.poolDetails.totalCount} Kişi)`;
+              } else if (financials.poolDetails && financials.poolDetails.childCount > 0) {
                   description += ` (Havuz Toplam: ${financials.poolDetails.totalCount} Kişi)`;
               }
 
@@ -1065,7 +1218,8 @@ const Preparation = () => {
                       updatedPrepItems[child.id] = {
                           ...updatedPrepItems[child.id],
                           extraItemAmount: 0,
-                          externalHealthRecordIds: []
+                          externalHealthRecordIds: [],
+                          manualExtraOverride: false
                       };
                   }
               });
@@ -1077,7 +1231,8 @@ const Preparation = () => {
                   updatedPrepItems[firm.id] = {
                       ...updatedPrepItems[firm.id],
                       extraItemAmount: 0,
-                      externalHealthRecordIds: []
+                      externalHealthRecordIds: [],
+                      manualExtraOverride: false
                   };
               }
 
@@ -1108,7 +1263,7 @@ const Preparation = () => {
               db.markExternalHealthServicesAsBilled(extIdsToBill);
           }
           setItems(updatedPrepItems);
-          db.savePreparationItems(Object.values(updatedPrepItems));
+          persistPrepItems(updatedPrepItems, true);
 
           // Toplu olarak atomic şekilde ekle ve doğrudan sunucuya yazılmasını bekle
           await db.addTransactionsBulk(newTransactions);
@@ -1465,18 +1620,21 @@ const formatCurrency = (val: number) => new Intl.NumberFormat('tr-TR', { style: 
                             {firm.serviceType === ServiceType.DOCTOR_ONLY && <span className="ml-1 text-[8px] bg-purple-500/20 text-purple-500 px-1 rounded">HEKİM</span>}
                         </div>
                         {financials.poolDetails && financials.poolDetails.childCount > 0 && (
-                            <div className="text-[9px] sm:text-[10px] text-emerald-400 sm:ml-6 mt-0.5 font-bold truncate">
-                                {financials.poolDetails.childCount} Şube Toplamı
+                            <div className={`text-[9px] sm:text-[10px] sm:ml-6 mt-0.5 font-bold leading-tight whitespace-normal ${financials.poolDetails.onlyBranchesBilled ? 'text-amber-400' : 'text-emerald-400'}`}>
+                                {financials.poolDetails.onlyBranchesBilled
+                                    ? `Ana şube 0 çalışan • Sadece alt şube (${financials.poolDetails.activeChildCount} şube / ${financials.poolDetails.totalCount} kişi)`
+                                    : `${financials.poolDetails.childCount} Şube Toplamı`}
                             </div>
                         )}
                     </td>
                     <td className="p-2 text-center">
                         <input 
-                            type="number" 
-                            min="0"
-                            value={currentCount} 
-                            onChange={(e) => handleUpdate(firm.id, 'currentEmployeeCount', e.target.value)} 
-                            className={`w-16 bg-slate-900 border ${currentCount > firm.basePersonLimit ? 'border-yellow-500 text-yellow-500' : 'border-slate-600 text-white'} rounded px-1 py-1 text-center outline-none focus:border-blue-500`} 
+                            type="text"
+                            inputMode="numeric"
+                            value={draftInputs[`${firm.id}_currentEmployeeCount`] ?? String(Number.isFinite(Number(currentCount)) ? currentCount : 0)} 
+                            onChange={(e) => handleNumericInputChange(firm.id, 'currentEmployeeCount', e.target.value)} 
+                            onBlur={() => handleNumericInputBlur(firm.id, 'currentEmployeeCount')}
+                            className={`w-16 bg-slate-900 border ${currentCount > firm.basePersonLimit ? 'border-yellow-500 text-yellow-500' : currentCount === 0 ? 'border-slate-700 text-slate-400' : 'border-slate-600 text-white'} rounded px-1 py-1 text-center outline-none focus:border-blue-500`} 
                         />
                     </td>
                     <td className="p-2 text-center">
@@ -1490,10 +1648,11 @@ const formatCurrency = (val: number) => new Intl.NumberFormat('tr-TR', { style: 
                     <td className="p-2 text-center">
                         <div className="flex flex-col items-center gap-0.5">
                             <input 
-                                type="number" 
-                                min="0" 
-                                value={extraAmount} 
-                                onChange={(e) => handleUpdate(firm.id, 'extraItemAmount', e.target.value)} 
+                                type="text"
+                                inputMode="decimal"
+                                value={draftInputs[`${firm.id}_extraItemAmount`] ?? String(Number.isFinite(Number(extraAmount)) ? extraAmount : 0)} 
+                                onChange={(e) => handleNumericInputChange(firm.id, 'extraItemAmount', e.target.value)} 
+                                onBlur={() => handleNumericInputBlur(firm.id, 'extraItemAmount')}
                                 className="w-16 bg-slate-900 border border-slate-600 rounded px-1 py-1 text-center text-white outline-none focus:border-blue-500" 
                                 placeholder="0" 
                             />
@@ -1647,7 +1806,7 @@ const formatCurrency = (val: number) => new Intl.NumberFormat('tr-TR', { style: 
                                           <option value="__CREATE__">➕ Yeni Firma Ekle (Sıralı Kayıt)</option>
                                           <option value="__NEVER_ASK__">🚫 Bu Firmayı Bir Daha Sorma (Kara Liste)</option>
                                           <optgroup label="── Mevcut Firmaya Bağla ──">
-                                              {firms.filter(f => !f.parentFirmId).sort((a,b) => a.name.localeCompare(b.name, 'tr')).map(f => (
+                                              {firms.filter(f => !f.parentFirmId).sort((a,b) => String(a.name ?? '').localeCompare(String(b.name ?? ''), 'tr')).map(f => (
                                                   <option key={f.id} value={f.id}>
                                                       🔗 {f.name} {f.sgkNumber ? `(Sicil: ${f.sgkNumber})` : '(Sicil Yok)'}
                                                   </option>
@@ -1718,20 +1877,18 @@ const formatCurrency = (val: number) => new Intl.NumberFormat('tr-TR', { style: 
           defaultGroup={selectedGroup !== 'ALL' && selectedGroup !== 'UNGROUPED' ? selectedGroup : undefined}
           globalSettings={globalSettings}
           onSaveCurrent={(createdFirm, employeeCount) => {
-              setItems(prev => {
-                  const updated = {
-                      ...prev,
-                      [createdFirm.id]: {
-                          firmId: createdFirm.id,
-                          currentEmployeeCount: employeeCount,
-                          extraItemAmount: 0
-                      }
-                  };
-                  db.savePreparationItems(Object.values(updated));
-                  return updated;
-              });
+              const updated = {
+                  ...itemsRef.current,
+                  [createdFirm.id]: {
+                      firmId: createdFirm.id,
+                      currentEmployeeCount: employeeCount,
+                      extraItemAmount: 0
+                  }
+              };
+              setItems(updated);
+              persistPrepItems(updated, true);
               setUploadedFirmIds(prev => prev.includes(createdFirm.id) ? prev : [...prev, createdFirm.id]);
-              setFirms(db.getFirms());
+              setFirms(db.getFirms().filter(firm => !firm.isPassive));
 
               if (sequentialIndex + 1 < sequentialQueue.length) {
                   setSequentialIndex(sequentialIndex + 1);
@@ -1825,7 +1982,7 @@ const formatCurrency = (val: number) => new Intl.NumberFormat('tr-TR', { style: 
                                               <option value="">-- Fatura Takip Cari Firmasını Seçin --</option>
                                               <option value="IGNORE">🚫 Bu Firmayı Atla (Faturaya Dahil Etme)</option>
                                               <optgroup label="Kayıtlı Firmalar">
-                                                  {firms.filter(f => !f.parentFirmId).sort((a,b) => a.name.localeCompare(b.name, 'tr')).map(f => (
+                                                  {firms.filter(f => !f.parentFirmId).sort((a,b) => String(a.name ?? '').localeCompare(String(b.name ?? ''), 'tr')).map(f => (
                                                       <option key={f.id} value={f.id}>{f.name}</option>
                                                   ))}
                                               </optgroup>
@@ -1867,7 +2024,7 @@ const formatCurrency = (val: number) => new Intl.NumberFormat('tr-TR', { style: 
           onClose={() => setIsGroupModalOpen(false)}
           onGroupsUpdated={() => {
               setGroups(db.getFirmGroups());
-              setFirms(db.getFirms());
+              setFirms(db.getFirms().filter(firm => !firm.isPassive));
           }}
       />
 
@@ -2015,18 +2172,16 @@ const formatCurrency = (val: number) => new Intl.NumberFormat('tr-TR', { style: 
                         const reactivated: Firm = { ...alertItem.firm, isPassive: false, passiveDate: undefined };
                         db.updateFirm(reactivated);
                         db.syncFirmPassiveToTetkik(alertItem.firm.id, alertItem.firm.name, false);
-                        setItems(prev => {
-                          const updated = {
-                            ...prev,
-                            [alertItem.firm.id]: {
-                              ...(prev[alertItem.firm.id] || { firmId: alertItem.firm.id, currentEmployeeCount: 0, extraItemAmount: 0 }),
-                              currentEmployeeCount: alertItem.count,
-                              ...(alertItem.extra && alertItem.extra > 0 ? { extraItemAmount: alertItem.extra } : {})
-                            }
-                          };
-                          db.savePreparationItems(Object.values(updated));
-                          return updated;
-                        });
+                        const updated = {
+                          ...itemsRef.current,
+                          [alertItem.firm.id]: {
+                            ...(itemsRef.current[alertItem.firm.id] || { firmId: alertItem.firm.id, currentEmployeeCount: 0, extraItemAmount: 0 }),
+                            currentEmployeeCount: alertItem.count,
+                            ...(alertItem.extra && alertItem.extra > 0 ? { extraItemAmount: alertItem.extra, manualExtraOverride: true } : {})
+                          }
+                        };
+                        setItems(updated);
+                        persistPrepItems(updated, true);
                         setUploadedFirmIds(prev => prev.includes(alertItem.firm.id) ? prev : [...prev, alertItem.firm.id]);
                         setPassiveExcelAlerts(prev => prev.filter(x => x.firm.id !== alertItem.firm.id));
                         loadData();

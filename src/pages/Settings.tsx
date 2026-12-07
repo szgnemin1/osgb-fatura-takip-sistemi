@@ -631,7 +631,7 @@ const Settings = () => {
       </header>
 
       {/* Modern Sekme (Tab) Menüsü */}
-      <div className="flex items-center gap-2 overflow-x-auto pb-2 border-b border-slate-800/80">
+      <div className="flex flex-wrap items-center gap-2 pb-2 border-b border-slate-800/80">
         <button
           onClick={() => setActiveTab('users')}
           className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all whitespace-nowrap ${
@@ -1107,7 +1107,7 @@ const Settings = () => {
                   min="0" 
                   max="100" 
                   value={globalSettings.expertPercentage} 
-                  onChange={e => setGlobalSettings(p => ({...p, expertPercentage: Number(e.target.value)}))} 
+                  onChange={e => setGlobalSettings(p => ({...p, expertPercentage: Math.min(100, Math.max(0, Number(e.target.value) || 0))}))} 
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white outline-none focus:border-blue-500"
                 />
               </div>
@@ -1118,7 +1118,7 @@ const Settings = () => {
                   min="0" 
                   max="100" 
                   value={globalSettings.doctorPercentage} 
-                  onChange={e => setGlobalSettings(p => ({...p, doctorPercentage: Number(e.target.value)}))} 
+                  onChange={e => setGlobalSettings(p => ({...p, doctorPercentage: Math.min(100, Math.max(0, Number(e.target.value) || 0))}))} 
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white outline-none focus:border-blue-500"
                 />
               </div>
@@ -1129,9 +1129,10 @@ const Settings = () => {
                 <label className="block text-sm font-medium text-slate-400 mb-2">Uzman KDV (%)</label>
                 <input 
                   type="number" 
-                  min="0" 
+                  min="0"
+                  max="100"
                   value={globalSettings.vatRateExpert} 
-                  onChange={e => setGlobalSettings(p => ({...p, vatRateExpert: Number(e.target.value)}))} 
+                  onChange={e => setGlobalSettings(p => ({...p, vatRateExpert: Math.min(100, Math.max(0, Number(e.target.value) || 0))}))} 
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white"
                 />
               </div>
@@ -1139,9 +1140,10 @@ const Settings = () => {
                 <label className="block text-sm font-medium text-slate-400 mb-2">Doktor KDV (%)</label>
                 <input 
                   type="number" 
-                  min="0" 
+                  min="0"
+                  max="100"
                   value={globalSettings.vatRateDoctor} 
-                  onChange={e => setGlobalSettings(p => ({...p, vatRateDoctor: Number(e.target.value)}))} 
+                  onChange={e => setGlobalSettings(p => ({...p, vatRateDoctor: Math.min(100, Math.max(0, Number(e.target.value) || 0))}))} 
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white"
                 />
               </div>
@@ -1149,9 +1151,10 @@ const Settings = () => {
                 <label className="block text-sm font-medium text-slate-400 mb-2">Sağlık KDV (%)</label>
                 <input 
                   type="number" 
-                  min="0" 
+                  min="0"
+                  max="100"
                   value={globalSettings.vatRateHealth} 
-                  onChange={e => setGlobalSettings(p => ({...p, vatRateHealth: Number(e.target.value)}))} 
+                  onChange={e => setGlobalSettings(p => ({...p, vatRateHealth: Math.min(100, Math.max(0, Number(e.target.value) || 0))}))} 
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-white"
                 />
               </div>

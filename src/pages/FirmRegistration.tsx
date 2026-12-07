@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../services/db';
 import { 
   Save, Building2, CheckCircle2, Trash2, Edit, Plus, X, Network, Stethoscope, 
@@ -11,6 +11,8 @@ import * as XLSX from 'xlsx';
 import { v4 as uuidv4 } from 'uuid';
 import { GroupManagerModal } from '../components/GroupManagerModal';
 import { ActionOtpModal } from '../components/ActionOtpModal';
+
+const tryCurrencyFormatter = new Intl.NumberFormat('tr-TR', { style: 'currency', currency: 'TRY' });
 
 const FirmRegistration = () => {
   const initialFormState: Omit<Firm, 'id'> = {
@@ -60,6 +62,8 @@ const FirmRegistration = () => {
   
   // Arama State
   const [searchTerm, setSearchTerm] = useState('');
+  const [firmListPage, setFirmListPage] = useState(1);
+  const FIRM_PAGE_SIZE = 50;
   
   // Excel Eşleşme State'i
   const [mappingData, setMappingData] = useState<any[] | null>(null);
@@ -117,10 +121,33 @@ const FirmRegistration = () => {
     ];
 
     const isNumeric = type === 'number' || numericFields.includes(name);
+    const nonNegativeFields = [
+      'basePersonLimit', 'baseFee', 'extraPersonFee', 'expertPercentage', 'doctorPercentage',
+      'yearlyFee', 'tolerancePercentage', 'secondaryBaseFee', 'secondaryBasePersonLimit',
+      'secondaryExtraPersonFee', 'vatRate'
+    ];
+    const percentFields = ['expertPercentage', 'doctorPercentage', 'tolerancePercentage', 'vatRate'];
+
+    let finalVal: any = value;
+    if (name === 'taxNumber') {
+      finalVal = String(value).replace(/\D/g, '').slice(0, 11);
+    } else if (isNumeric) {
+      if (value === '') {
+        finalVal = '';
+      } else {
+        let num = Number(value);
+        if (!Number.isFinite(num)) num = 0;
+        if (nonNegativeFields.includes(name)) num = Math.max(0, num);
+        if (percentFields.includes(name)) num = Math.min(100, num);
+        else if (name.toLowerCase().includes('limit')) num = Math.min(100000, num);
+        else num = Math.min(100000000, num);
+        finalVal = num;
+      }
+    }
 
     setFormData(prev => ({
       ...prev,
-      [name]: isNumeric ? (value === '' ? '' : Number(value)) : value
+      [name]: finalVal
     }));
   };
 
@@ -323,7 +350,7 @@ const FirmRegistration = () => {
                   });
               }
 
-              proposedMappings.sort((a, b) => a.excelName.localeCompare(b.excelName, 'tr'));
+              proposedMappings.sort((a, b) => String(a.excelName ?? '').localeCompare(String(b.excelName ?? ''), 'tr'));
               setMappingData(proposedMappings);
               setMappingPage(1);
           } catch (error: any) {
@@ -508,19 +535,31 @@ const FirmRegistration = () => {
       });
   };
 
-  const activeFirmCount = existingFirms.filter(f => !f.isPassive).length;
-  const passiveFirmCount = existingFirms.filter(f => f.isPassive).length;
+  const activeFirmCount = useMemo(() => existingFirms.filter(f => !f.isPassive).length, [existingFirms]);
+  const passiveFirmCount = useMemo(() => existingFirms.filter(f => f.isPassive).length, [existingFirms]);
 
-  const filteredFirms = existingFirms.filter(f => {
-    if (statusFilter === 'ACTIVE' && f.isPassive) return false;
-    if (statusFilter === 'PASSIVE' && !f.isPassive) return false;
+  const parentFirmOptions = useMemo(() => {
+    const currentId = isEditing ? (formData as Firm).id : '';
+    return existingFirms.filter(f => !f.isPassive && !f.parentFirmId && f.id !== currentId);
+  }, [existingFirms, isEditing, formData]);
+
+  const filteredFirms = useMemo(() => {
     const q = searchTerm.toLowerCase();
-    const matchesSearch = f.name.toLowerCase().includes(q) || (f.taxNumber || '').includes(q) || (f.contactPerson || '').toLowerCase().includes(q) || (f.email || '').toLowerCase().includes(q);
-    const matchesGroup = selectedGroupFilter === 'ALL'
-      ? true
-      : (selectedGroupFilter === 'UNGROUPED' ? !f.group : f.group === selectedGroupFilter);
-    return matchesSearch && matchesGroup;
-  });
+    return existingFirms.filter(f => {
+      if (statusFilter === 'ACTIVE' && f.isPassive) return false;
+      if (statusFilter === 'PASSIVE' && !f.isPassive) return false;
+      const matchesSearch =
+        !q ||
+        String(f.name ?? '').toLowerCase().includes(q) ||
+        String(f.taxNumber ?? '').toLowerCase().includes(q) ||
+        String(f.contactPerson ?? '').toLowerCase().includes(q) ||
+        String(f.email ?? '').toLowerCase().includes(q);
+      const matchesGroup = selectedGroupFilter === 'ALL'
+        ? true
+        : (selectedGroupFilter === 'UNGROUPED' ? !f.group : f.group === selectedGroupFilter);
+      return matchesSearch && matchesGroup;
+    });
+  }, [existingFirms, statusFilter, searchTerm, selectedGroupFilter]);
 
   // --- RENDER HELPERS ---
   const renderPricingFields = (prefix: '' | 'secondary', model: PricingModel, tiers: PricingTier[], tierSetter: any, tierRemover: any, newTierState: any, newTierStateSetter: any) => {
@@ -791,9 +830,7 @@ const FirmRegistration = () => {
                             className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:border-purple-500 outline-none cursor-pointer"
                         >
                             <option value="">-- Yok (Bağımsız / Ana Firma) --</option>
-                            {existingFirms
-                                .filter(f => isEditing ? f.id !== (formData as Firm).id : true)
-                                .map(f => (
+                            {parentFirmOptions.map(f => (
                                     <option key={f.id} value={f.id}>{f.name}</option>
                                 ))
                             }
@@ -1152,21 +1189,21 @@ const FirmRegistration = () => {
                  <div className="flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 ml-1">
                      <button
                          type="button"
-                         onClick={() => { setStatusFilter('ACTIVE'); setSelectedFirms([]); }}
+                         onClick={() => { setStatusFilter('ACTIVE'); setSelectedFirms([]); setFirmListPage(1); }}
                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${statusFilter === 'ACTIVE' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'}`}
                      >
                          Aktif ({activeFirmCount})
                      </button>
                      <button
                          type="button"
-                         onClick={() => { setStatusFilter('PASSIVE'); setSelectedFirms([]); }}
+                         onClick={() => { setStatusFilter('PASSIVE'); setSelectedFirms([]); setFirmListPage(1); }}
                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${statusFilter === 'PASSIVE' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-white'}`}
                      >
                          Pasif ({passiveFirmCount})
                      </button>
                      <button
                          type="button"
-                         onClick={() => { setStatusFilter('ALL'); setSelectedFirms([]); }}
+                         onClick={() => { setStatusFilter('ALL'); setSelectedFirms([]); setFirmListPage(1); }}
                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${statusFilter === 'ALL' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'}`}
                      >
                          Tümü
@@ -1178,7 +1215,7 @@ const FirmRegistration = () => {
                  {/* Grup Filtresi */}
                  <select
                      value={selectedGroupFilter}
-                     onChange={(e) => setSelectedGroupFilter(e.target.value)}
+                     onChange={(e) => { setSelectedGroupFilter(e.target.value); setFirmListPage(1); }}
                      className="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-xs text-slate-200 outline-none focus:border-blue-500 cursor-pointer"
                  >
                      <option value="ALL">Tüm Gruplar</option>
@@ -1203,7 +1240,7 @@ const FirmRegistration = () => {
                         type="text" 
                         placeholder="Firma Ara..." 
                         value={searchTerm} 
-                        onChange={(e) => setSearchTerm(e.target.value)} 
+                        onChange={(e) => { setSearchTerm(e.target.value); setFirmListPage(1); }} 
                         className="w-full bg-slate-900 border border-slate-600 rounded-lg pl-9 pr-3 py-2 text-xs text-slate-200 outline-none focus:border-blue-500"
                      />
                  </div>
@@ -1264,7 +1301,7 @@ const FirmRegistration = () => {
                     </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-700">
-                    {filteredFirms.map(firm => (
+                    {filteredFirms.slice((Math.min(firmListPage, Math.max(1, Math.ceil(filteredFirms.length / FIRM_PAGE_SIZE))) - 1) * FIRM_PAGE_SIZE, Math.min(firmListPage, Math.max(1, Math.ceil(filteredFirms.length / FIRM_PAGE_SIZE))) * FIRM_PAGE_SIZE).map(firm => (
                         <tr key={firm.id} className={`hover:bg-slate-700/50 ${selectedFirms.includes(firm.id) ? 'bg-blue-900/20' : ''}`}>
                             <td className="p-2 text-center">
                                 <button onClick={() => toggleSelect(firm.id)} className="text-slate-500 hover:text-blue-400">
@@ -1294,7 +1331,7 @@ const FirmRegistration = () => {
                                     <span className="text-[8px] sm:text-[10px] bg-orange-500/20 text-orange-400 px-1 sm:px-2 py-0.5 sm:py-1 rounded border border-orange-500/30 truncate block text-center">E-ARŞİV</span>
                                 )}
                             </td>
-                            <td className="p-2 text-slate-400 text-right truncate" title={new Intl.NumberFormat('tr-TR', { style: 'currency', currency: 'TRY' }).format(firm.baseFee)}>{new Intl.NumberFormat('tr-TR', { style: 'currency', currency: 'TRY' }).format(firm.baseFee)}</td>
+                            <td className="p-2 text-slate-400 text-right truncate" title={tryCurrencyFormatter.format(firm.baseFee || 0)}>{tryCurrencyFormatter.format(firm.baseFee || 0)}</td>
                             <td className="p-2 text-center">
                                 {firm.serviceType === ServiceType.EXPERT_ONLY ? (
                                     <span className="text-[9px] sm:text-xs bg-blue-500/10 text-blue-400 px-1 sm:px-2 py-0.5 sm:py-1 rounded block truncate">Uzman</span>
@@ -1338,6 +1375,35 @@ const FirmRegistration = () => {
                     {filteredFirms.length === 0 && <tr><td colSpan={7} className="p-8 text-center text-slate-500">Kayıtlı firma bulunamadı.</td></tr>}
                 </tbody>
             </table>
+            {filteredFirms.length > FIRM_PAGE_SIZE && (() => {
+                const totalFirmPages = Math.max(1, Math.ceil(filteredFirms.length / FIRM_PAGE_SIZE));
+                const safeFirmPage = Math.min(firmListPage, totalFirmPages);
+                return (
+                    <div className="flex items-center justify-between px-4 py-3 bg-slate-900/80 border-t border-slate-700 text-xs">
+                        <span className="text-slate-400">
+                            Toplam <b>{filteredFirms.length}</b> firma • Sayfa <b>{safeFirmPage}</b> / {totalFirmPages}
+                        </span>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setFirmListPage(p => Math.max(1, p - 1))}
+                                disabled={safeFirmPage <= 1}
+                                className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+                            >
+                                Önceki
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setFirmListPage(p => Math.min(totalFirmPages, p + 1))}
+                                disabled={safeFirmPage >= totalFirmPages}
+                                className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+                            >
+                                Sonraki
+                            </button>
+                        </div>
+                    </div>
+                );
+            })()}
         </div>
       </div>
 

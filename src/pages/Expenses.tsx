@@ -46,8 +46,11 @@ const Expenses = () => {
   // --- İŞLEMLER ---
   const handleAddCategory = (e: React.FormEvent) => {
       e.preventDefault();
-      if(!newCatName.trim()) return;
-      db.addExpenseCategory(newCatName);
+      if(!newCatName.trim()) {
+          alert('Lütfen bir kategori adı giriniz.');
+          return;
+      }
+      db.addExpenseCategory(newCatName.trim());
       setNewCatName('');
   };
 
@@ -59,9 +62,20 @@ const Expenses = () => {
 
   const handleAddExpense = (e: React.FormEvent) => {
       e.preventDefault();
-      if(!expenseForm.categoryId || !expenseForm.amount) return;
-
+      if(!expenseForm.categoryId || !expenseForm.amount) {
+          alert('Lütfen kategori ve tutar alanlarını doldurunuz.');
+          return;
+      }
+      const numAmt = Number(expenseForm.amount);
+      if (!Number.isFinite(numAmt) || numAmt <= 0 || numAmt > 100000000) {
+          alert("Lütfen 0'dan büyük geçerli bir gider tutarı giriniz.");
+          return;
+      }
       const dateObj = new Date(expenseForm.date);
+      if (isNaN(dateObj.getTime()) || dateObj.getFullYear() < 2000 || dateObj.getFullYear() > 2040) {
+          alert('Lütfen 2000–2040 arasında geçerli bir tarih giriniz.');
+          return;
+      }
       db.addExpense({
           categoryId: expenseForm.categoryId,
           amount: Number(expenseForm.amount),
@@ -181,17 +195,17 @@ const Expenses = () => {
       {/* --- TABLO GÖRÜNÜMÜ (COMPACT MATRIX - EKRANA TAM SIĞDIRMA & SIFIR YATAY KAYDIRMA) --- */}
       {activeTab === 'MATRIX' && (
           <div className="flex-1 bg-slate-800 border border-slate-700 rounded-xl overflow-hidden flex flex-col shadow-xl relative min-h-0">
-              <div className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar">
-                  <table className="w-full table-fixed text-left border-collapse">
+              <div className="flex-1 overflow-auto custom-scrollbar">
+                  <table className="w-full min-w-[1120px] text-left border-collapse">
                       <thead className="bg-slate-900/95 text-[10px] uppercase text-slate-400 font-bold sticky top-0 z-20 shadow-md">
                           <tr>
-                              <th className="py-2.5 px-2.5 border-b border-r border-slate-800 w-[18%] truncate font-bold text-slate-300">Gider Kalemi</th>
+                              <th className="py-2.5 px-3 border-b border-r border-slate-800 min-w-[160px] font-bold text-slate-300 sticky left-0 bg-slate-900 z-30">Gider Kalemi</th>
                               {['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'].map((m, mIdx) => {
                                   const isCurrent = mIdx === currentMonth - 1 && selectedYear === new Date().getFullYear();
                                   return (
                                       <th 
                                           key={m} 
-                                          className={`py-2 px-0.5 text-center w-[6%] border-b border-r border-slate-800 font-bold truncate transition-colors ${
+                                          className={`py-2 px-2 text-right min-w-[74px] border-b border-r border-slate-800 font-bold whitespace-nowrap transition-colors ${
                                               isCurrent ? 'bg-blue-600/30 text-blue-300 font-extrabold' : ''
                                           }`}
                                           title={m}
@@ -200,20 +214,20 @@ const Expenses = () => {
                                       </th>
                                   );
                               })}
-                              <th className="py-2.5 px-2 text-right border-b border-slate-800 w-[10%] truncate font-bold text-white">TOPLAM</th>
+                              <th className="py-2.5 px-3 text-right border-b border-slate-800 min-w-[100px] whitespace-nowrap font-bold text-white">TOPLAM</th>
                           </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-700/50">
                           {/* Toplam Satırı - Sticky */}
                           <tr className="bg-slate-800/95 font-bold sticky top-[29px] z-20 shadow-sm text-xs">
-                              <td className="py-2 px-2.5 text-blue-400 border-r border-slate-700 truncate font-extrabold">TOPLAM</td>
+                              <td className="py-2 px-3 text-blue-400 border-r border-slate-700 font-extrabold sticky left-0 bg-slate-800 z-20">TOPLAM</td>
                               {Array(12).fill(0).map((_, i) => {
                                   const colTotal = getMatrixData().reduce((sum, r) => sum + r.months[i], 0);
                                   const isCurrent = i === currentMonth - 1 && selectedYear === new Date().getFullYear();
                                   return (
                                       <td 
                                           key={i} 
-                                          className={`py-2 px-0.5 text-center text-blue-400 font-mono border-r border-slate-700 truncate text-[11px] tabular-nums tracking-tight ${
+                                          className={`py-2 px-2 text-right text-blue-400 font-mono border-r border-slate-700 whitespace-nowrap text-[11px] tabular-nums tracking-tight ${
                                               isCurrent ? 'bg-blue-600/20 font-bold' : ''
                                           }`}
                                           title={colTotal > 0 ? formatCurrency(colTotal) : ''}
@@ -222,7 +236,7 @@ const Expenses = () => {
                                       </td>
                                   );
                               })}
-                              <td className="py-2 px-2 text-right text-rose-400 font-mono font-black border-l border-slate-700 truncate text-[11px] tabular-nums" title={formatCurrency(totalExpenseYear)}>
+                              <td className="py-2 px-3 text-right text-rose-400 font-mono font-black border-l border-slate-700 whitespace-nowrap text-[11px] tabular-nums" title={formatCurrency(totalExpenseYear)}>
                                   {formatCurrency(totalExpenseYear)}
                               </td>
                           </tr>
@@ -230,7 +244,7 @@ const Expenses = () => {
                           {/* Veriler */}
                           {getMatrixData().map((row, idx) => (
                               <tr key={row.id} className={`group text-xs ${idx % 2 === 0 ? 'bg-slate-800/40' : 'bg-slate-800/10'} hover:bg-slate-700/50 transition-colors`}>
-                                  <td className="py-2 px-2.5 font-medium text-slate-300 border-r border-slate-700/50 truncate group-hover:text-white" title={row.name}>
+                                  <td className="py-2 px-3 font-medium text-slate-300 border-r border-slate-700/50 whitespace-nowrap group-hover:text-white sticky left-0 bg-slate-800 z-10" title={row.name}>
                                       {row.name}
                                   </td>
                                   {row.months.map((amount, mIdx) => {
@@ -238,7 +252,7 @@ const Expenses = () => {
                                       return (
                                           <td 
                                               key={mIdx} 
-                                              className={`py-2 px-0.5 text-center font-mono border-r border-slate-700/30 truncate text-[11px] tabular-nums tracking-tight transition-colors ${
+                                              className={`py-2 px-2 text-right font-mono border-r border-slate-700/30 whitespace-nowrap text-[11px] tabular-nums tracking-tight transition-colors ${
                                                   isCurrent ? 'bg-blue-500/5' : ''
                                               } ${amount > 0 ? 'text-slate-200 group-hover:text-white font-medium' : 'text-slate-600'}`}
                                               title={amount > 0 ? formatCurrency(amount) : ''}
@@ -247,7 +261,7 @@ const Expenses = () => {
                                           </td>
                                       );
                                   })}
-                                  <td className="py-2 px-2 font-bold text-right text-slate-200 border-l border-slate-700/50 font-mono truncate text-[11px] tabular-nums group-hover:text-white" title={formatCurrency(row.total)}>
+                                  <td className="py-2 px-3 font-bold text-right text-slate-200 border-l border-slate-700/50 font-mono whitespace-nowrap text-[11px] tabular-nums group-hover:text-white" title={formatCurrency(row.total)}>
                                       {formatCurrency(row.total)}
                                   </td>
                               </tr>

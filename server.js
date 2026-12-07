@@ -213,42 +213,46 @@ function normalizeCompanyName(name) {
     return withoutSuffix.length >= 2 ? withoutSuffix : cleaned;
 }
 
+// Yardımcı: Tetkik Takip sevk verilerini dosyadan veya yerel HTTP köprüsünden oku
+async function loadTetkikReferrals() {
+    const candidatePaths = [
+        process.env.TETKIK_DATA_PATH,
+        path.join(__dirname, 'osgb-tetkik-takip', 'global_data.json'),
+        path.join(__dirname, '..', 'osgb-tetkik-takip', 'global_data.json'),
+        'C:\\osgb-tetkik\\extracted\\osgb-tetkik-takip-sistemi-main\\global_data.json',
+        'C:\\osgb-tetkik\\app\\global_data.json',
+        'C:\\osgb-tetkik\\global_data.json',
+        'C:\\Users\\emins\\Downloads\\osgb-tetkik-takip\\global_data.json'
+    ].filter(Boolean);
+
+    const tetkikDataPath = candidatePaths.find(p => {
+        try { return fs.existsSync(p); } catch (_) { return false; }
+    }) || null;
+
+    if (tetkikDataPath) {
+        const tetkikRaw = JSON.parse(fs.readFileSync(tetkikDataPath, 'utf8'));
+        return Array.isArray(tetkikRaw.referrals) ? tetkikRaw.referrals : [];
+    }
+
+    const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
+    try {
+        const resp = await fetch(`${tetkikUrl}/api/internal/referrals`, { signal: AbortSignal.timeout(5000) });
+        if (resp.ok) {
+            const data = await resp.json();
+            if (Array.isArray(data.referrals)) {
+                return data.referrals;
+            }
+        }
+    } catch (httpErr) {
+        console.warn('[Tetkik] HTTP köprüsünden sevk çekilemedi:', httpErr.message);
+    }
+    return null;
+}
+
 // Tetkik Takip Eşitleme (Tarih Aralıklı & Yarı Manuel Seçim Desteği)
 async function reconcileWithTetkik(startDateStr = null, endDateStr = null, purgeOtherUnbilled = false) {
     try {
-        const candidatePaths = [
-            process.env.TETKIK_DATA_PATH,
-            path.join(__dirname, 'osgb-tetkik-takip', 'global_data.json'),
-            path.join(__dirname, '..', 'osgb-tetkik-takip', 'global_data.json'),
-            'C:\\osgb-tetkik\\extracted\\osgb-tetkik-takip-sistemi-main\\global_data.json',
-            'C:\\osgb-tetkik\\app\\global_data.json',
-            'C:\\osgb-tetkik\\global_data.json',
-            'C:\\Users\\emins\\Downloads\\osgb-tetkik-takip\\global_data.json'
-        ].filter(Boolean);
-
-        let tetkikDataPath = candidatePaths.find(p => {
-            try { return fs.existsSync(p); } catch (_) { return false; }
-        }) || null;
-
-        let referrals = null;
-        if (tetkikDataPath) {
-            const tetkikRaw = JSON.parse(fs.readFileSync(tetkikDataPath, 'utf8'));
-            referrals = tetkikRaw.referrals || [];
-        } else {
-            // Dosya yolu farklı bir klasördeyse doğrudan çalışan Tetkik sunucusundan (localhost HTTP) çek
-            const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
-            try {
-                const resp = await fetch(`${tetkikUrl}/api/internal/referrals`, { signal: AbortSignal.timeout(8000) });
-                if (resp.ok) {
-                    const data = await resp.json();
-                    if (Array.isArray(data.referrals)) {
-                        referrals = data.referrals;
-                    }
-                }
-            } catch (httpErr) {
-                console.warn('[Tetkik Eşitleme] HTTP köprüsünden sevk çekilemedi:', httpErr.message);
-            }
-        }
+        const referrals = await loadTetkikReferrals();
 
         if (!referrals) {
             return { success: false, reason: 'Tetkik veri dosyası bulunamadı ve Tetkik sunucusuna ulaşılamadı.' };
@@ -680,6 +684,11 @@ const authenticateToken = (req, res, next) => {
     if (!token) return res.status(401).json({ error: 'Erişim reddedildi.' });
     jwt.verify(token, JWT_SECRET, (err, user) => {
         if (err) return res.status(403).json({ error: 'Geçersiz token.' });
+        // Özel amaçlı geçici jetonların (2FA giriş öncesi tempToken, OTP kanıt jetonu vb.)
+        // normal oturum jetonu olarak kullanılmasını engelle
+        if (user && user.purpose) {
+            return res.status(403).json({ error: 'Geçersiz oturum jetonu.' });
+        }
         req.user = user;
         next();
     });
@@ -1197,6 +1206,7 @@ app.post('/api/security/request-action-otp', authenticateToken, async (req, res)
             reasonDetail: String(reasonDetail || ''),
             userId: req.user?.id,
             username: req.user?.username,
+            attempts: 0,
             expiresAt: Date.now() + 5 * 60 * 1000
         });
 
@@ -1233,15 +1243,20 @@ app.post('/api/security/verify-action-otp', authenticateToken, async (req, res) 
             return res.status(400).json({ error: 'Bu onay kodu bu işlem için geçerli değildir.' });
         }
         if (String(code).trim() !== record.code) {
-            await logAuditEvent(req, 'SECURITY_ACTION_OTP_FAILED', { actionType: record.actionType, reasonDetail: record.reasonDetail }, 'FAILURE');
-            return res.status(400).json({ error: 'Hatalı onay kodu. Yetkili telefona gelen 6 haneli kodu doğru giriniz.' });
+            record.attempts = (record.attempts || 0) + 1;
+            await logAuditEvent(req, 'SECURITY_ACTION_OTP_FAILED', { actionType: record.actionType, reasonDetail: record.reasonDetail, attempts: record.attempts }, 'FAILURE');
+            if (record.attempts >= 5) {
+                actionOtpStore.delete(actionId);
+                return res.status(429).json({ error: 'Çok fazla hatalı kod denemesi. Güvenlik için bu onay kodu iptal edildi, lütfen yeni kod isteyin.' });
+            }
+            return res.status(400).json({ error: `Hatalı onay kodu. Kalan deneme hakkı: ${5 - record.attempts}` });
         }
 
         actionOtpStore.delete(actionId);
 
-        // Kısa ömürlü (2 dk) tek kullanımlık doğrulama kanıtı üret
+        // Kısa ömürlü (2 dk) tek kullanımlık doğrulama kanıtı üret (jti ile tekrar kullanım korumalı)
         const otpProofToken = jwt.sign(
-            { purpose: 'action_otp_verified', actionType: record.actionType, userId: req.user?.id },
+            { purpose: 'action_otp_verified', actionType: record.actionType, userId: req.user?.id, jti: crypto.randomUUID() },
             JWT_SECRET,
             { expiresIn: '2m' }
         );
@@ -1253,14 +1268,31 @@ app.post('/api/security/verify-action-otp', authenticateToken, async (req, res) 
     }
 });
 
+// Tek kullanımlık OTP kanıt jetonu tüketim kaydı (replay koruması)
+const consumedActionOtpJtis = new Map();
+function consumeActionOtpProof(otpProofToken, expectedActionType) {
+    const now = Date.now();
+    for (const [k, ts] of consumedActionOtpJtis.entries()) {
+        if (now - ts > 5 * 60 * 1000) consumedActionOtpJtis.delete(k);
+    }
+    const p = jwt.verify(otpProofToken || '', JWT_SECRET);
+    if (!p || p.purpose !== 'action_otp_verified' || p.actionType !== expectedActionType || !p.jti) {
+        return false;
+    }
+    if (consumedActionOtpJtis.has(p.jti)) {
+        return false;
+    }
+    consumedActionOtpJtis.set(p.jti, now);
+    return true;
+}
+
 // Yetkili Onay Kodu İle Fabrika Ayarlarına Dönme
 app.post('/api/system/factory-reset', authenticateToken, requireAdmin, async (req, res) => {
     try {
         const { otpProofToken } = req.body;
         try {
-            const p = jwt.verify(otpProofToken || '', JWT_SECRET);
-            if (p.purpose !== 'action_otp_verified' || p.actionType !== 'FACTORY_RESET') {
-                return res.status(403).json({ error: 'Fabrika ayarlarına dönmek için yetkili telefon onay kodu zorunludur.' });
+            if (!consumeActionOtpProof(otpProofToken, 'FACTORY_RESET')) {
+                return res.status(403).json({ error: 'Fabrika ayarlarına dönmek için geçerli ve kullanılmamış yetkili telefon onay kodu zorunludur.' });
             }
         } catch (_) {
             return res.status(403).json({ error: 'Fabrika ayarlarına dönmek için yetkili telefon onay kodu zorunludur.' });
@@ -1289,9 +1321,8 @@ app.post('/api/system/clear-transactions', authenticateToken, requireAdmin, asyn
     try {
         const { otpProofToken } = req.body;
         try {
-            const p = jwt.verify(otpProofToken || '', JWT_SECRET);
-            if (p.purpose !== 'action_otp_verified' || p.actionType !== 'CLEAR_TRANSACTIONS') {
-                return res.status(403).json({ error: 'Cari hareketleri silmek için yetkili telefon onay kodu zorunludur.' });
+            if (!consumeActionOtpProof(otpProofToken, 'CLEAR_TRANSACTIONS')) {
+                return res.status(403).json({ error: 'Cari hareketleri silmek için geçerli ve kullanılmamış yetkili telefon onay kodu zorunludur.' });
             }
         } catch (_) {
             return res.status(403).json({ error: 'Cari hareketleri silmek için yetkili telefon onay kodu zorunludur.' });
@@ -1751,15 +1782,48 @@ app.post('/api/save', authenticateToken, async (req, res) => {
         // Atomik ve yüksek performanslı SQLite transaction başlat
         await db.run('BEGIN IMMEDIATE TRANSACTION');
 
+        // İzinli tablo beyaz listesi ve sunucu tarafı sayısal sınır doğrulaması
+        const ALLOWED_UPSERT_TABLES = new Set(['firms', 'transactions', 'preparation', 'expense_categories', 'expenses', 'external_health']);
+        const ALLOWED_ID_FIELDS = new Set(['id', 'firmId']);
+        const isSafeMoney = (v) => v === undefined || v === null || v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= 100000000);
+        const isSafeCount = (v) => v === undefined || v === null || v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= 100000);
+
+        const validateItemBounds = (tableName, item) => {
+            if (!item || typeof item !== 'object') return false;
+            if (tableName === 'transactions') {
+                return isSafeMoney(item.debt) && isSafeMoney(item.credit);
+            }
+            if (tableName === 'expenses') {
+                return isSafeMoney(item.amount);
+            }
+            if (tableName === 'preparation') {
+                return isSafeCount(item.currentEmployeeCount) && isSafeMoney(item.extraItemAmount);
+            }
+            if (tableName === 'firms') {
+                return isSafeMoney(item.baseFee) && isSafeMoney(item.extraPersonFee) && isSafeMoney(item.yearlyFee) && isSafeCount(item.basePersonLimit);
+            }
+            return true;
+        };
+
         // Helper to UPSERT data securely and delete removed items
         const upsertTable = async (key, tableName, idField = 'id', allowDelete = true) => {
             if (!newData[key]) return;
+            if (!ALLOWED_UPSERT_TABLES.has(tableName) || !ALLOWED_ID_FIELDS.has(idField)) {
+                throw new Error('Geçersiz tablo adı');
+            }
             const arr = JSON.parse(newData[key]);
+            if (!Array.isArray(arr)) throw new Error('Geçersiz liste formatı');
             const incomingIds = [];
             
             const insertStmt = await db.prepare(`INSERT OR REPLACE INTO ${tableName} (${idField}, data) VALUES (?, ?)`);
             for (const item of arr) {
-                if (item[idField]) {
+                if (item && item[idField]) {
+                    if (!validateItemBounds(tableName, item)) {
+                        await insertStmt.finalize();
+                        const err = new Error(`Geçersiz sayısal değer tespit edildi (${tableName}).`);
+                        err.statusCode = 400;
+                        throw err;
+                    }
                     incomingIds.push(item[idField]);
                     await insertStmt.run(item[idField], JSON.stringify(item));
                 }
@@ -1803,7 +1867,8 @@ app.post('/api/save', authenticateToken, async (req, res) => {
     } catch (e) {
         try { await db.run('ROLLBACK'); } catch (_) {}
         console.error('Kayıt hatası:', e);
-        res.status(500).json({ error: 'Kayıt başarısız', details: e.message });
+        const status = e.statusCode || 500;
+        res.status(status).json({ error: status === 400 ? e.message : 'Kayıt başarısız', details: status === 400 ? undefined : e.message });
     }
 });
 
@@ -1813,6 +1878,17 @@ app.post('/api/transactions/bulk', authenticateToken, async (req, res) => {
         const { transactions } = req.body;
         if (!Array.isArray(transactions) || transactions.length === 0) {
             return res.status(400).json({ error: 'Liste boş' });
+        }
+        // Sunucu tarafı sayısal aralık doğrulaması (negatif, NaN, aşırı büyük değer reddi)
+        for (const t of transactions) {
+            if (!t || typeof t !== 'object' || !t.id) {
+                return res.status(400).json({ error: 'Geçersiz işlem kaydı.' });
+            }
+            const d = Number(t.debt ?? 0);
+            const c = Number(t.credit ?? 0);
+            if (!Number.isFinite(d) || d < 0 || d > 100000000 || !Number.isFinite(c) || c < 0 || c > 100000000) {
+                return res.status(400).json({ error: 'İşlem tutarı geçersiz aralıkta (0 ile 100.000.000 TL arasında olmalıdır).' });
+            }
         }
         await db.run('BEGIN IMMEDIATE TRANSACTION');
         const insertStmt = await db.prepare('INSERT OR REPLACE INTO transactions (id, data) VALUES (?, ?)');
@@ -2032,8 +2108,8 @@ app.post('/api/transactions/approve', authenticateToken, async (req, res) => {
     }
 });
 
-// 3.5 API: Sunucu Bilgisi (Ağ IP'si ve Sabit Link İçin)
-app.get('/api/server-info', (req, res) => {
+// 3.5 API: Sunucu Bilgisi (Ağ IP'si ve Sabit Link İçin - Yetkili)
+app.get('/api/server-info', authenticateToken, (req, res) => {
     res.json({
         ip: ip.address(),
         port: PORT,
@@ -2191,8 +2267,8 @@ app.post('/api/batches/rotate-codes', authenticateToken, async (req, res) => {
     }
 });
 
-// 5.2 Aktif Dağıtımı ve Canlı İlerlemeyi Getir (Admin & Genel)
-app.get('/api/batches/active', async (req, res) => {
+// 5.2 Aktif Dağıtımı ve Canlı İlerlemeyi Getir (Yetkili Kullanıcılar)
+app.get('/api/batches/active', authenticateToken, async (req, res) => {
     try {
         const rows = await db.all("SELECT id, data FROM invoice_batches ORDER BY id DESC LIMIT 5");
         let activeBatch = null;
@@ -2777,6 +2853,68 @@ app.get('/api/tetkik/companies', authenticateToken, async (req, res) => {
     } catch (e) {
         console.error('Tetkik companies error:', e);
         res.status(500).json({ error: 'Tetkik firmaları yüklenemedi' });
+    }
+});
+
+// 6.1.5 Sevk Sisteminden Gelen Nakit ve POS Gelir Özeti (Ana Sayfa için)
+app.get('/api/tetkik/income-summary', authenticateToken, async (req, res) => {
+    try {
+        const referrals = await loadTetkikReferrals();
+        const emptyBucket = () => ({ cash: 0, pos: 0, total: 0, cashCount: 0, posCount: 0 });
+        const summary = {
+            connected: Array.isArray(referrals),
+            thisMonth: emptyBucket(),
+            thisYear: emptyBucket(),
+            allTime: emptyBucket(),
+            monthly: {}
+        };
+
+        if (!Array.isArray(referrals)) {
+            return res.json({ success: true, ...summary });
+        }
+
+        const now = new Date();
+        const curMonth = now.getMonth() + 1;
+        const curYear = now.getFullYear();
+
+        for (const r of referrals) {
+            if (!r || r.isExternalRecord) continue;
+            if (r.status === 'CANCELLED') continue;
+            const pm = r.paymentMethod;
+            if (pm !== 'CASH' && pm !== 'POS') continue;
+
+            const amount = Number(r.totalPrice) || 0;
+            if (amount <= 0) continue;
+
+            const d = new Date(r.referralDate || Date.now());
+            if (isNaN(d.getTime())) continue;
+            const m = d.getMonth() + 1;
+            const y = d.getFullYear();
+            const ymKey = `${y}-${String(m).padStart(2, '0')}`;
+
+            const addTo = (bucket) => {
+                if (pm === 'CASH') {
+                    bucket.cash += amount;
+                    bucket.cashCount += 1;
+                } else {
+                    bucket.pos += amount;
+                    bucket.posCount += 1;
+                }
+                bucket.total += amount;
+            };
+
+            addTo(summary.allTime);
+            if (y === curYear) addTo(summary.thisYear);
+            if (y === curYear && m === curMonth) addTo(summary.thisMonth);
+
+            if (!summary.monthly[ymKey]) summary.monthly[ymKey] = emptyBucket();
+            addTo(summary.monthly[ymKey]);
+        }
+
+        res.json({ success: true, ...summary });
+    } catch (e) {
+        console.error('Tetkik income summary error:', e);
+        res.status(500).json({ error: 'Sevk nakit/POS özeti alınamadı' });
     }
 });
 
@@ -3511,8 +3649,8 @@ function stopTelegramBot() {
 
 // --- TELEGRAM BOT YÖNETİM ENDPOİNTLERİ ---
 
-// 1. Ayarları ve Yetkili Listesini Getir
-app.get('/api/telegram/config', authenticateToken, async (req, res) => {
+// 1. Ayarları ve Yetkili Listesini Getir (Yalnızca Admin)
+app.get('/api/telegram/config', authenticateToken, requireAdmin, async (req, res) => {
     try {
         if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
         const config = await db.get("SELECT * FROM telegram_config WHERE id = 1");
@@ -6623,6 +6761,20 @@ app.post('/api/mutabakat/public-respond', async (req, res) => {
                 if (!allowedExts.includes(ext)) {
                     return res.status(400).json({ error: 'Geçersiz dosya formatı. Lütfen PDF, Excel (.xlsx, .xls, .csv) veya görsel formatında bir belge yükleyiniz.' });
                 }
+                // İçerik (magic-bytes) doğrulaması: uzantı ile dosya başlığı eşleşmeli
+                const isValidMagicBytes = (buf, extension) => {
+                    if (!buf || buf.length < 4) return false;
+                    if (extension === '.pdf') return buf.slice(0, 5).toString('ascii') === '%PDF-';
+                    if (extension === '.png') return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47;
+                    if (extension === '.jpg' || extension === '.jpeg') return buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF;
+                    if (extension === '.xlsx' || extension === '.docx') return buf[0] === 0x50 && buf[1] === 0x4B && (buf[2] === 0x03 || buf[2] === 0x05);
+                    if (extension === '.xls' || extension === '.doc') return buf[0] === 0xD0 && buf[1] === 0xCF && buf[2] === 0x11 && buf[3] === 0xE0;
+                    if (extension === '.csv') return !buf.slice(0, Math.min(buf.length, 4096)).includes(0x00);
+                    return false;
+                };
+                if (!isValidMagicBytes(fileBuf, ext)) {
+                    return res.status(400).json({ error: 'Dosya içeriği seçilen uzantı ile uyuşmuyor. Lütfen geçerli bir belge yükleyiniz.' });
+                }
                 const safeOriginalName = path.basename(disputeFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
                 savedDisputeFileName = safeOriginalName;
                 const diskFileName = `${token}_${Date.now()}_${safeOriginalName}`;
@@ -6699,8 +6851,15 @@ app.get('/api/mutabakat/dispute-file/:token', async (req, res) => {
             return res.status(404).send('Müşteriye ait ekstre veya itiraz belgesi bulunamadı.');
         }
 
-        const filename = rec.dispute_file_name || 'karsi_ekstre';
-        res.download(rec.dispute_file_path, filename);
+        // Dizin aşımı (Path Traversal) koruması: Dosya yalnızca reconciliation_files klasöründe olabilir
+        const resolvedBase = path.resolve(reconciliationFilesDir);
+        const resolvedTarget = path.resolve(rec.dispute_file_path);
+        if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+            return res.status(403).send('Yetkisiz dosya erişimi engellendi.');
+        }
+
+        const filename = path.basename(rec.dispute_file_name || 'karsi_ekstre');
+        res.download(resolvedTarget, filename);
     } catch (e) {
         console.error('Ekstre belgesi getirme hatası:', e);
         res.status(500).send('Dosya indirilemedi.');

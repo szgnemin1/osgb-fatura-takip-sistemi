@@ -245,6 +245,12 @@ const Invoices: React.FC = () => {
 
   const [historyStartDate, setHistoryStartDate] = useState('');
   const [historyEndDate, setHistoryEndDate] = useState('');
+  const [historyPage, setHistoryPage] = useState(1);
+  const HISTORY_PAGE_SIZE = 50;
+
+  useEffect(() => {
+    setHistoryPage(1);
+  }, [filterType, searchQuery, historyStartDate, historyEndDate, activeTab]);
 
   // Çoklu Kesim & İş Paylaşımı State'leri
   const [isMultiUserModalOpen, setIsMultiUserModalOpen] = useState(false);
@@ -252,7 +258,10 @@ const Invoices: React.FC = () => {
 
   const checkActiveBatch = async () => {
     try {
-      const res = await fetch('/api/batches/active');
+      const token = localStorage.getItem('auth_token');
+      const res = await fetch('/api/batches/active', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
+      });
       if (res.ok) {
         const json = await res.json();
         setActiveBatchInfo(json);
@@ -284,7 +293,7 @@ const Invoices: React.FC = () => {
     setPendingInvoices(
       allInvoices
         .filter(t => t.status === 'PENDING')
-        .sort((a, b) => a.firmName.localeCompare(b.firmName, 'tr'))
+        .sort((a, b) => String(a.firmName ?? '').localeCompare(String(b.firmName ?? ''), 'tr'))
     );
     setApprovedInvoices(
       allInvoices
@@ -484,7 +493,8 @@ const Invoices: React.FC = () => {
               </select>
             </div>
 
-            {/* Çoklu Kesim (İş Paylaşımı) Butonu */}
+            {/* Çoklu Kesim (İş Paylaşımı) Butonu — sadece Bekleyenler sekmesinde */}
+            {activeTab === 'PENDING' && (
             <button
               type="button"
               onClick={() => setIsMultiUserModalOpen(true)}
@@ -496,6 +506,7 @@ const Invoices: React.FC = () => {
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse ml-0.5" />
               )}
             </button>
+            )}
           </div>
         </div>
 
@@ -1143,8 +1154,13 @@ const Invoices: React.FC = () => {
         {/* ======================================================== */}
         {/* --- TAB 2: GEÇMİŞ FATURALAR (ARŞİV TABLOSU) --- */}
         {/* ======================================================== */}
-        {activeTab === 'HISTORY' && (
-          <div className="flex-1 overflow-auto bg-slate-950/30">
+        {activeTab === 'HISTORY' && (() => {
+          const totalHistoryPages = Math.max(1, Math.ceil(filteredApproved.length / HISTORY_PAGE_SIZE));
+          const safeHistoryPage = Math.min(historyPage, totalHistoryPages);
+          const pagedApproved = filteredApproved.slice((safeHistoryPage - 1) * HISTORY_PAGE_SIZE, safeHistoryPage * HISTORY_PAGE_SIZE);
+          return (
+          <div className="flex-1 flex flex-col min-h-0 bg-slate-950/30">
+            <div className="flex-1 overflow-auto">
             <table className="w-full table-fixed text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-slate-900 z-10 border-b border-slate-800 shadow-sm">
                 <tr className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
@@ -1156,7 +1172,7 @@ const Invoices: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {filteredApproved.map(inv => (
+                {pagedApproved.map(inv => (
                   <tr key={inv.id} className="hover:bg-slate-800/40 transition-colors">
                     <td className="py-1.5 px-2">
                       <div className="flex flex-col gap-0.5">
@@ -1203,8 +1219,35 @@ const Invoices: React.FC = () => {
                 )}
               </tbody>
             </table>
+            </div>
+            {filteredApproved.length > HISTORY_PAGE_SIZE && (
+              <div className="flex items-center justify-between px-4 py-2.5 bg-slate-900 border-t border-slate-800 text-xs shrink-0">
+                <span className="text-slate-400">
+                  Toplam <b>{filteredApproved.length}</b> arşiv fatura • Sayfa <b>{safeHistoryPage}</b> / {totalHistoryPages}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryPage(p => Math.max(1, p - 1))}
+                    disabled={safeHistoryPage <= 1}
+                    className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+                  >
+                    Önceki
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryPage(p => Math.min(totalHistoryPages, p + 1))}
+                    disabled={safeHistoryPage >= totalHistoryPages}
+                    className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+                  >
+                    Sonraki
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-        )}
+          );
+        })()}
 
       </div>
 

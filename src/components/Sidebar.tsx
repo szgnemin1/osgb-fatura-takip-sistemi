@@ -143,29 +143,18 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
               <Settings className="w-5 h-5" />
               <span>Ayarlar & Yedek</span>
             </NavLink>
-            <button 
-              onClick={() => {
-                if (window.confirm("Çıkış yapmak istediğinize emin misiniz?")) {
-                  window.dispatchEvent(new Event('auth_error'));
-                }
-              }} 
-              className="w-full flex items-center gap-3 px-3 py-2 rounded-lg transition-colors text-rose-400 hover:bg-rose-500/10 hover:text-rose-300 text-left text-sm"
-            >
-              <LogOut className="w-5 h-5" />
-              <span>Çıkış Yap</span>
-            </button>
           </div>
         </nav>
 
-        {/* Kullanıcı Profil Özeti */}
-        <div className="p-3 border-t border-slate-800 bg-slate-950/40">
+        {/* Kullanıcı Profil Özeti & Çıkış */}
+        <div className="p-2.5 border-t border-slate-800 bg-slate-950/40 shrink-0 flex items-center gap-2">
           <NavLink 
             to="/settings"
             onClick={() => window.innerWidth < 768 && onClose()}
-            className="flex items-center gap-2.5 p-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/60 transition-all group"
+            className="flex-1 min-w-0 flex items-center gap-2 p-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 hover:bg-slate-800/60 transition-all group"
             title="Kullanıcı Ayarları ve Profil"
           >
-            <div className="w-8 h-8 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400 font-bold text-sm shrink-0 group-hover:scale-105 transition-transform">
+            <div className="w-7 h-7 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400 font-bold text-xs shrink-0">
               {(currentUser.username || 'A').charAt(0).toUpperCase()}
             </div>
             <div className="truncate flex-1 min-w-0">
@@ -178,11 +167,22 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
                 )}
               </div>
             </div>
-            <Settings className="w-4 h-4 text-slate-500 group-hover:text-slate-300 shrink-0" />
           </NavLink>
+          <button
+            type="button"
+            onClick={() => {
+              if (window.confirm("Çıkış yapmak istediğinize emin misiniz?")) {
+                window.dispatchEvent(new Event('auth_error'));
+              }
+            }}
+            className="p-2.5 rounded-lg bg-rose-500/10 hover:bg-rose-600 text-rose-400 hover:text-white border border-rose-500/30 transition-colors shrink-0"
+            title="Çıkış Yap"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
         </div>
 
-        <div className="p-2.5 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400 bg-slate-950/60">
+        <div className="p-2 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400 bg-slate-950/60 shrink-0">
           <span className="text-[11px] text-slate-500 font-mono">v2.2.0</span>
           <button 
             type="button"
