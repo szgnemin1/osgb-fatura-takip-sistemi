@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { trIncludes } from '../utils/turkishSearch';
 import io from 'socket.io-client';
 import {
   Receipt,
@@ -358,12 +359,11 @@ export const CuttingPortal: React.FC = () => {
   const filteredPending = useMemo(() => {
     return pendingInvoices.filter(inv => {
       const matchesType = filterType === 'ALL' || inv.invoiceType === filterType;
-      const q = searchQuery.toLowerCase().trim();
       const matchesSearch =
-        !q ||
-        inv.firmName.toLowerCase().includes(q) ||
-        (inv.taxNumber && inv.taxNumber.includes(q)) ||
-        (inv.description && inv.description.toLowerCase().includes(q));
+        !searchQuery.trim() ||
+        trIncludes(inv.firmName, searchQuery) ||
+        trIncludes(inv.taxNumber, searchQuery) ||
+        trIncludes(inv.description, searchQuery);
       return matchesType && matchesSearch;
     });
   }, [pendingInvoices, filterType, searchQuery]);
@@ -371,12 +371,11 @@ export const CuttingPortal: React.FC = () => {
   const filteredApproved = useMemo(() => {
     return approvedInvoices.filter(inv => {
       const matchesType = filterType === 'ALL' || inv.invoiceType === filterType;
-      const q = searchQuery.toLowerCase().trim();
       const matchesSearch =
-        !q ||
-        inv.firmName.toLowerCase().includes(q) ||
-        (inv.taxNumber && inv.taxNumber.includes(q)) ||
-        (inv.description && inv.description.toLowerCase().includes(q));
+        !searchQuery.trim() ||
+        trIncludes(inv.firmName, searchQuery) ||
+        trIncludes(inv.taxNumber, searchQuery) ||
+        trIncludes(inv.description, searchQuery);
       return matchesType && matchesSearch;
     });
   }, [approvedInvoices, filterType, searchQuery]);

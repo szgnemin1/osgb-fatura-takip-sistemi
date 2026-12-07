@@ -7,6 +7,7 @@ import { useNavigate } from 'react-router-dom';
 import * as XLSX from 'xlsx';
 import { GroupManagerModal } from '../components/GroupManagerModal';
 import { SequentialFirmModal, UnmatchedQueueItem } from '../components/SequentialFirmModal';
+import { trIncludes } from '../utils/turkishSearch';
 import { CheckCircle } from 'lucide-react';
 
 const months = [
@@ -638,7 +639,7 @@ const Preparation = () => {
   // --- FİLTRELEME MANTIĞI ---
   const filteredFirms = firms.filter(f => {
     const safeName = f.name || '';
-    const matchesSearch = safeName.toLowerCase().includes(searchTerm.toLowerCase());
+    const matchesSearch = trIncludes(safeName, searchTerm);
     const matchesType = filterType === 'ALL' || f.defaultInvoiceType === filterType;
     const matchesUpload = uploadedFirmIds.length > 0 ? uploadedFirmIds.includes(f.id) : true;
     const matchesGroup = selectedGroup === 'ALL'

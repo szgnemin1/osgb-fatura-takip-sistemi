@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../services/db';
+import { trIncludes } from '../utils/turkishSearch';
 import { Firm, PricingModel, GlobalSettings } from '../types';
 import { FileSignature, Search, Download, Settings, X, Save, CheckCircle, Clock, TrendingUp, Percent, Filter, Send, Mail, MessageSquare, Loader2 } from 'lucide-react';
 import { COMPANY_LOGO_BASE64 } from '../assets/logoBase64';
@@ -399,7 +400,7 @@ const Quotes = () => {
   };
 
   const filteredFirms = firms.filter(f => {
-    const matchesSearch = f.name.toLowerCase().includes(searchTerm.toLowerCase());
+    const matchesSearch = trIncludes(f.name, searchTerm);
     const matchesGroup = selectedGroup === 'ALL'
       ? true
       : selectedGroup === 'UNGROUPED'

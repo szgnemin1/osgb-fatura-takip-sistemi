@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { db } from '../services/db';
+import { trIncludes } from '../utils/turkishSearch';
 import { Transaction, TransactionType, InvoiceType, Firm, ServiceType, GlobalSettings } from '../types';
 import {
   Receipt,
@@ -318,10 +319,9 @@ const Invoices: React.FC = () => {
     return pendingInvoices.filter(inv => {
       if (filterType !== 'ALL' && inv.invoiceType !== filterType) return false;
       if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchName = inv.firmName?.toLowerCase().includes(q);
-        const matchTax = inv.taxNumber?.toLowerCase().includes(q);
-        const matchDesc = inv.description?.toLowerCase().includes(q);
+        const matchName = trIncludes(inv.firmName, searchQuery);
+        const matchTax = trIncludes(inv.taxNumber, searchQuery);
+        const matchDesc = trIncludes(inv.description, searchQuery);
         if (!matchName && !matchTax && !matchDesc) return false;
       }
       return true;
@@ -333,9 +333,8 @@ const Invoices: React.FC = () => {
     return approvedInvoices.filter(inv => {
       if (filterType !== 'ALL' && inv.invoiceType !== filterType) return false;
       if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const matchName = inv.firmName?.toLowerCase().includes(q);
-        const matchTax = inv.taxNumber?.toLowerCase().includes(q);
+        const matchName = trIncludes(inv.firmName, searchQuery);
+        const matchTax = trIncludes(inv.taxNumber, searchQuery);
         if (!matchName && !matchTax) return false;
       }
       const invTime = new Date(inv.date).getTime();

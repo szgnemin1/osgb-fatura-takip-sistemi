@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../services/db';
+import { trIncludes } from '../utils/turkishSearch';
 import { 
   QrCode, Smartphone, RefreshCw, Send, CheckCircle2, AlertCircle, 
   AlertTriangle, Clock, X, Check, Copy, Download, Search, 
@@ -561,9 +562,10 @@ export const Reconciliation: React.FC = () => {
 
   // Filtreleme (Genel Tablo İçin)
   const filteredItems = items.filter(item => {
-    const matchesSearch = item.firm_name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                          (item.phone && item.phone.includes(searchTerm)) ||
-                          (item.email && item.email.toLowerCase().includes(searchTerm.toLowerCase()));
+    const matchesSearch = !searchTerm.trim() ||
+                          trIncludes(item.firm_name, searchTerm) ||
+                          trIncludes(item.phone, searchTerm) ||
+                          trIncludes(item.email, searchTerm);
     if (!matchesSearch) return false;
 
     const hasPhone = Boolean(item.phone && item.phone.trim().length >= 10);
@@ -581,12 +583,11 @@ export const Reconciliation: React.FC = () => {
   const filteredApproved = approvedItems.filter(item => {
     if (showOnlyLatestApproved && !item.is_latest) return false;
     if (!approvedSearchTerm.trim()) return true;
-    const term = approvedSearchTerm.toLowerCase();
     return (
-      (item.firm_name && item.firm_name.toLowerCase().includes(term)) ||
-      (item.phone && item.phone.includes(term)) ||
-      (item.email && item.email.toLowerCase().includes(term)) ||
-      (item.responder_name && item.responder_name.toLowerCase().includes(term))
+      trIncludes(item.firm_name, approvedSearchTerm) ||
+      trIncludes(item.phone, approvedSearchTerm) ||
+      trIncludes(item.email, approvedSearchTerm) ||
+      trIncludes(item.responder_name, approvedSearchTerm)
     );
   });
 
@@ -3284,15 +3285,13 @@ export const Reconciliation: React.FC = () => {
 
       {/* TOPLU FİRMA TELEFON & E-POSTA GİRİŞ MODALI */}
       {showBulkContactModal && (() => {
-        const q = String(bulkContactSearch || '').toLowerCase().trim();
+        const q = String(bulkContactSearch || '').trim();
         const safeRows = Array.isArray(bulkContactRows) ? bulkContactRows : [];
         const filteredRows = safeRows.filter(r => {
           const p = String(r.phone || '').trim();
-          const e = String(r.email || '').toLowerCase();
-          const n = String(r.firmName || '').toLowerCase();
           if (bulkContactOnlyMissing && p.length >= 10) return false;
           if (!q) return true;
-          return n.includes(q) || p.includes(q) || e.includes(q);
+          return trIncludes(r.firmName, q) || trIncludes(p, q) || trIncludes(r.email, q);
         });
         const changedCount = safeRows.filter(
           r => String(r.phone || '').trim() !== String(r.originalPhone || '').trim() ||

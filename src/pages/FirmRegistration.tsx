@@ -11,6 +11,7 @@ import * as XLSX from 'xlsx';
 import { v4 as uuidv4 } from 'uuid';
 import { GroupManagerModal } from '../components/GroupManagerModal';
 import { ActionOtpModal } from '../components/ActionOtpModal';
+import { trIncludes } from '../utils/turkishSearch';
 
 const tryCurrencyFormatter = new Intl.NumberFormat('tr-TR', { style: 'currency', currency: 'TRY' });
 
@@ -544,16 +545,15 @@ const FirmRegistration = () => {
   }, [existingFirms, isEditing, formData]);
 
   const filteredFirms = useMemo(() => {
-    const q = searchTerm.toLowerCase();
     return existingFirms.filter(f => {
       if (statusFilter === 'ACTIVE' && f.isPassive) return false;
       if (statusFilter === 'PASSIVE' && !f.isPassive) return false;
       const matchesSearch =
-        !q ||
-        String(f.name ?? '').toLowerCase().includes(q) ||
-        String(f.taxNumber ?? '').toLowerCase().includes(q) ||
-        String(f.contactPerson ?? '').toLowerCase().includes(q) ||
-        String(f.email ?? '').toLowerCase().includes(q);
+        !searchTerm.trim() ||
+        trIncludes(f.name, searchTerm) ||
+        trIncludes(f.taxNumber, searchTerm) ||
+        trIncludes(f.contactPerson, searchTerm) ||
+        trIncludes(f.email, searchTerm);
       const matchesGroup = selectedGroupFilter === 'ALL'
         ? true
         : (selectedGroupFilter === 'UNGROUPED' ? !f.group : f.group === selectedGroupFilter);

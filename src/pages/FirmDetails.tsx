@@ -5,6 +5,7 @@ import { db } from '../services/db';
 import { Firm, Transaction, TransactionType, InvoiceType } from '../types';
 import { exporter } from '../services/exporter';
 import { ActionOtpModal } from '../components/ActionOtpModal';
+import { trIncludes } from '../utils/turkishSearch';
 import { FileText, Search, PlusCircle, ArrowDownLeft, ArrowUpRight, Building2, Download, Table, ArrowLeft, Wallet, ChevronRight, MinusCircle, Pencil, Trash2, CheckCircle2, Clock, FileCheck, AlertCircle, X } from 'lucide-react';
 
 const FirmDetails = () => {
@@ -47,7 +48,7 @@ const FirmDetails = () => {
     }
   }, [selectedFirmId, activeModal, editingId]); // editingId değişince de yenile (silme sonrası vb)
 
-  const filteredFirms = firms.filter(f => f.name.toLowerCase().includes(searchTerm.toLowerCase()));
+  const filteredFirms = firms.filter(f => trIncludes(f.name, searchTerm));
 
   const handleApproveCheque = (id: string) => {
     const t = transactions.find(item => item.id === id);

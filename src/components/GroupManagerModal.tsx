@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../services/db';
+import { trIncludes } from '../utils/turkishSearch';
 import { Firm } from '../types';
 import { X, Plus, Edit2, Trash2, Check, Search, Folder, CheckSquare, Square, Save } from 'lucide-react';
 
@@ -173,12 +174,11 @@ export const GroupManagerModal: React.FC<GroupManagerModalProps> = ({
   };
 
   const filteredFirms = firms.filter(f => {
-    const q = firmSearch.toLowerCase().trim();
-    if (!q) return true;
+    if (!firmSearch.trim()) return true;
     return (
-      (f.name || '').toLowerCase().includes(q) ||
-      (f.taxNumber || '').toLowerCase().includes(q) ||
-      (f.group || '').toLowerCase().includes(q)
+      trIncludes(f.name, firmSearch) ||
+      trIncludes(f.taxNumber, firmSearch) ||
+      trIncludes(f.group, firmSearch)
     );
   });
 
