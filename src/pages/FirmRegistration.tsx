@@ -1,6 +1,7 @@
+/* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
 
 import React, { useState, useEffect, useMemo } from 'react';
-import { db } from '../services/db';
+import { db, fetchWithAuth } from '../services/db';
 import { 
   Save, Building2, CheckCircle2, Trash2, Edit, Plus, X, Network, Stethoscope, 
   CheckSquare, Square, Search, FileText, Upload, Folder, Settings, Phone, Mail, 
@@ -37,6 +38,11 @@ const FirmRegistration = () => {
     tiers: [],
     serviceType: ServiceType.BOTH,
     isKdvExcluded: false, // Varsayılan KDV Dahil
+    dangerClass: 'Tehlikeli',
+    shortName: '',
+    assignedDoctor: '',
+    assignedSpecialist: '',
+    defaultPaymentMethod: 'INVOICE',
     // İkincil Model Varsayılanları
     hasSecondaryModel: false,
     secondaryPricingModel: PricingModel.STANDARD,
@@ -65,6 +71,8 @@ const FirmRegistration = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [firmListPage, setFirmListPage] = useState(1);
   const FIRM_PAGE_SIZE = 50;
+  const [tetkikSpecialists, setTetkikSpecialists] = useState<string[]>([]);
+  const [tetkikDoctors, setTetkikDoctors] = useState<string[]>([]);
   
   // Excel Eşleşme State'i
   const [mappingData, setMappingData] = useState<any[] | null>(null);
@@ -101,6 +109,15 @@ const FirmRegistration = () => {
 
   useEffect(() => {
     loadFirms();
+    fetchWithAuth('/api/personnel/from-tetkik')
+      .then(r => r.json())
+      .then(data => {
+        if (data?.success) {
+          setTetkikSpecialists(Array.isArray(data.specialists) ? data.specialists : []);
+          setTetkikDoctors(Array.isArray(data.doctors) ? data.doctors : []);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
@@ -732,6 +749,14 @@ const FirmRegistration = () => {
       )}
 
       <form onSubmit={handleSubmit} className="bg-slate-800 border border-slate-700 rounded-xl p-6 shadow-xl mb-12 relative">
+        <div className="mb-5 px-3.5 py-2.5 bg-emerald-500/10 border border-emerald-500/30 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-300">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>
+              <b>Tek Merkez Firma Kaydı:</b> Buradan eklediğiniz veya güncellediğiniz firma otomatik olarak <b>Fatura</b> + <b>Tetkik / Sevk</b> + <b>Sertifika (ProCertify)</b> sistemlerine kendi kurallarına uygun şekilde eş zamanlı kaydedilir.
+            </span>
+          </div>
+        </div>
         {isEditing && (
             <div className="mb-6 p-3 bg-amber-500/10 border border-amber-500/40 rounded-lg flex items-center justify-between text-amber-300">
                 <div className="flex items-center gap-2">
@@ -887,6 +912,121 @@ const FirmRegistration = () => {
                             <option value={ServiceType.EXPERT_ONLY}>Sadece İş Güvenliği Uzmanı</option>
                             <option value={ServiceType.DOCTOR_ONLY}>Sadece İşyeri Hekimi</option>
                         </select>
+                    </div>
+                </div>
+
+                {/* Sevk / Tetkik & Sertifika Kuralları (Tek Merkez Senkron Alanları) */}
+                <div className="pt-3 mt-1 border-t border-slate-700/70 space-y-3">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-300 flex items-center justify-between">
+                        <span>Sevk / Tetkik & Sertifika Kuralları</span>
+                        <span className="text-[10px] font-normal text-slate-400">Otomatik 3'lü Senkron</span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        <div>
+                            <label className="block text-xs font-semibold text-amber-300 mb-1">Tehlike Sınıfı (Sevk)</label>
+                            <select
+                                name="dangerClass"
+                                value={formData.dangerClass || 'Tehlikeli'}
+                                onChange={handleChange}
+                                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:border-amber-500 outline-none cursor-pointer"
+                            >
+                                <option value="Az Tehlikeli">Az Tehlikeli</option>
+                                <option value="Tehlikeli">Tehlikeli</option>
+                                <option value="Çok Tehlikeli">Çok Tehlikeli</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label className="block text-xs font-semibold text-cyan-300 mb-1">Sevk Ödeme Şekli</label>
+                            <select
+                                name="defaultPaymentMethod"
+                                value={formData.defaultPaymentMethod || 'INVOICE'}
+                                onChange={handleChange}
+                                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:border-cyan-500 outline-none cursor-pointer"
+                            >
+                                <option value="INVOICE">Fatura (Cari)</option>
+                                <option value="CASH">Nakit</option>
+                                <option value="POS">POS / Kart</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label className="block text-xs font-semibold text-indigo-300 mb-1">Sertifika Kısa Adı</label>
+                            <input
+                                type="text"
+                                name="shortName"
+                                value={formData.shortName || ''}
+                                onChange={handleChange}
+                                placeholder="Boşsa otomatik üretilir"
+                                className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:border-indigo-500 outline-none"
+                            />
+                        </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div>
+                            <div className="flex items-center justify-between mb-1">
+                                <label className="block text-xs font-semibold text-slate-300">Atanan İşyeri Hekimi (Sevk & Sertifika)</label>
+                                {tetkikDoctors.length > 0 && (
+                                    <span className="text-[10px] text-emerald-400">Sevk sisteminden gelir</span>
+                                )}
+                            </div>
+                            {tetkikDoctors.length > 0 ? (
+                                <select
+                                    name="assignedDoctor"
+                                    value={formData.assignedDoctor || ''}
+                                    onChange={handleChange}
+                                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-white text-xs focus:border-blue-500 outline-none"
+                                >
+                                    <option value="">-- Hekim Seçiniz --</option>
+                                    {formData.assignedDoctor && !tetkikDoctors.includes(formData.assignedDoctor) && (
+                                        <option value={formData.assignedDoctor}>{formData.assignedDoctor} (Mevcut)</option>
+                                    )}
+                                    {tetkikDoctors.map(d => (
+                                        <option key={d} value={d}>{d}</option>
+                                    ))}
+                                </select>
+                            ) : (
+                                <input
+                                    type="text"
+                                    name="assignedDoctor"
+                                    value={formData.assignedDoctor || ''}
+                                    onChange={handleChange}
+                                    placeholder="Örn: Dr. Ahmet Yılmaz"
+                                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-white text-xs focus:border-blue-500 outline-none"
+                                />
+                            )}
+                        </div>
+                        <div>
+                            <div className="flex items-center justify-between mb-1">
+                                <label className="block text-xs font-semibold text-slate-300">Atanan İSG Uzmanı (Sevk & Sertifika)</label>
+                                {tetkikSpecialists.length > 0 && (
+                                    <span className="text-[10px] text-blue-400">Sevk sisteminden gelir</span>
+                                )}
+                            </div>
+                            {tetkikSpecialists.length > 0 ? (
+                                <select
+                                    name="assignedSpecialist"
+                                    value={formData.assignedSpecialist || ''}
+                                    onChange={handleChange}
+                                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-white text-xs focus:border-blue-500 outline-none"
+                                >
+                                    <option value="">-- İSG Uzmanı Seçiniz --</option>
+                                    {formData.assignedSpecialist && !tetkikSpecialists.includes(formData.assignedSpecialist) && (
+                                        <option value={formData.assignedSpecialist}>{formData.assignedSpecialist} (Mevcut)</option>
+                                    )}
+                                    {tetkikSpecialists.map(s => (
+                                        <option key={s} value={s}>{s}</option>
+                                    ))}
+                                </select>
+                            ) : (
+                                <input
+                                    type="text"
+                                    name="assignedSpecialist"
+                                    value={formData.assignedSpecialist || ''}
+                                    onChange={handleChange}
+                                    placeholder="Örn: Mehmet Demir"
+                                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-white text-xs focus:border-blue-500 outline-none"
+                                />
+                            )}
+                        </div>
                     </div>
                 </div>
             </div>

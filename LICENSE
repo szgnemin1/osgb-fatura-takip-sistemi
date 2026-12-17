@@ -2,7 +2,7 @@
 
 https://polyformproject.org/licenses/noncommercial/1.0.0
 
-Copyright (c) 2026 Emin Sezgin <m.e.sezgin04@gmail.com>
+Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>
 
 ## 1. License Grant
 Each contributor grants you a license, as to its own copyright and other intellectual property rights, to run, copy, modify, distribute, and otherwise use this software, subject to the conditions below.
@@ -14,8 +14,8 @@ You may run, copy, modify, distribute, and otherwise use this software only for 
 1. That does not have as its primary purpose or directed towards commercial advantage or monetary compensation; and
 2. Where you do not receive, charge, or require any fee, payment, or other monetary consideration in connection with the software.
 
-## 3. Strict Commercial Sale Prohibition (Kesin Ücretli Satış Yasağı)
-Under no circumstances may you sell, resell, sublicense, rent, lease, or charge any fee for this software, its source code, or any modified versions thereof, whether standalone or bundled with other software or services. Any attempt to monetize, sell, or distribute this software for a fee constitutes an immediate breach of this license and terminates all rights granted herein.
+## 3. Strict Prohibition Against Commercial Sale & Bundling (Satış ve Sisteme Dahil Ederek Pazarlama Yasağı)
+Under no circumstances may you sell, resell, sublicense, rent, lease, offer as a paid SaaS/service, or charge any fee for this software, its source code, or any modified or derivative versions thereof, whether standalone or incorporated/bundled into another software, product, or system without prior written permission from the copyright holder (Mehmet Emin Sezgin / szgn_emin). Any attempt to monetize, sell, or commercially distribute this software or a system containing it constitutes an immediate breach of this license and terminates all rights granted herein.
 
 ## 4. Notices
 You must ensure that anyone who gets a copy of any part of this software from you also gets a copy of this license and all copyright notices.
@@ -31,16 +31,17 @@ This software is provided "as is", without warranty of any kind, express or impl
 
 ---
 
-## 🇹🇷 Türkçe Açıklama ve Hukuki Şartlar
+## Türkçe Açıklama ve Hukuki Şartlar
 
-Bu yazılım açık kaynak kodlu olup **PolyForm Noncommercial License 1.0.0** lisansı altındadır.
+Bu yazılımın tüm fikri ve mali hakları **Mehmet Emin Sezgin (`szgn_emin`, `m.e.sezgin04@gmail.com`)** tarafına aittir. Yazılım **PolyForm Noncommercial License 1.0.0** koşulları altında açık kaynak olarak sunulmaktadır.
 
-1. **Açık Kaynak Kullanımı ve İnceleme:**
-   Kaynak kodları herkes tarafından serbestçe incelenebilir, öğrenilebilir, kişisel veya kurum içi operasyonlarda ücretsiz olarak kullanılabilir ve geliştirilebilir.
+1. **Açık Kaynak İnceleme ve Ticari Olmayan Kullanım:**
+   Kaynak kodları şahsi öğrenme, inceleme ve yazarın yazılı izniyle tanımlanmış ticari olmayan veya yetkili kurum içi operasyonlar kapsamında kullanılabilir.
 
-2. **Kesin Ticari Satış Yasağı:**
-   * Bu yazılımın, kaynak kodlarının veya bu kodlardan türetilen değiştirilmiş herhangi bir sürümünün **ücretli olarak satılması, pazarlanması, lisanslanması, kiralanması (ücretli SaaS olarak sunulması dahil) veya herhangi bir bedel karşılığında devredilmesi KESİNLİKLE YASAKTIR.**
-   * Bu yazılımı veya parçalarını ticari bir kazanç aracı olarak satan veya satmaya teşebbüs eden tüm gerçek ve tüzel kişiler hakkında 5846 Sayılı Fikir ve Sanat Eserleri Kanunu ve uluslararası fikri mülkiyet yasaları çerçevesinde yasal işlem başlatma hakkı saklıdır.
+2. **İzinsiz Satış ve Başka Bir Sisteme Dahil Ederek Satma Yasağı:**
+   - Bu yazılımın, kaynak kodlarının veya bunlardan türetilen herhangi bir sürümünün yazarın önceden alınmış açık yazılı izni olmaksızın **ücret karşılığı satılması, pazarlanması, kiralanması, ücretli SaaS/hizmet olarak sunulması veya alt lisanslanması KESİNLİKLE YASAKTIR.**
+   - Bu yazılımı veya bir parçasını kendi ürününe, paketine ya da sistemine dahil eden üçüncü kişiler dahi, ortaya çıkan ürünü/sistemi para karşılığı satamaz veya ticari kazanç amacıyla pazarlayamaz.
+   - Bu koşullara aykırı her türlü kullanım lisansı kendiliğinden sona erdirir ve 5846 Sayılı Fikir ve Sanat Eserleri Kanunu ile uluslararası fikri mülkiyet mevzuatı kapsamında hukuki/cezai başvuru hakkı doğurur.
 
-3. **Telif Hakkı Bildirimi:**
-   Yazılımın kopyalarında veya türetilmiş çalışmalarında bu lisans metninin ve Emin Sezgin'e ait telif hakkı bildiriminin aynen korunması zorunludur.
+3. **Telif Bildiriminin Korunması:**
+   Yazılımın tüm kopyalarında ve türevlerinde bu `LICENSE` metni ile `Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>` telif bildirimlerinin eksiksiz korunması zorunludur.

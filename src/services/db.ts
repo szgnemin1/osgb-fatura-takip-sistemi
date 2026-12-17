@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
 
 import { Firm, Transaction, TransactionType, PreparationItem, InvoiceType, GlobalSettings, PricingTier, ExpenseCategory, Expense, AppUser, TelegramConfig, TelegramAllowedUser, ReconciliationItem, WhatsAppStatus, SmtpConfig, ReconciliationStats, ReconciliationStage, QuarterScheduleInfo, AutopilotStatus, WhatsAppInboxMessage, WhatsAppInboxThread } from '../types';
 
@@ -165,16 +166,36 @@ export const db = {
   getFirms: (): Firm[] => (getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []) || []).sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''), 'tr')),
   saveFirms: (firms: Firm[]) => setStorage(STORAGE_KEYS.FIRMS, firms),
   
+  syncFirmToAllSystems: (firm: Firm) => {
+    if (isElectron || !firm?.name) return;
+    fetchWithAuth('/api/firms/sync-all-systems', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: firm.id,
+        name: firm.name,
+        shortName: firm.shortName || '',
+        dangerClass: firm.dangerClass || 'Tehlikeli',
+        assignedDoctor: firm.assignedDoctor || '',
+        assignedSpecialist: firm.assignedSpecialist || '',
+        defaultPaymentMethod: firm.defaultPaymentMethod || 'INVOICE',
+        isPassive: Boolean(firm.isPassive)
+      })
+    }).catch(() => {});
+  },
+
   addFirm: (firm: Omit<Firm, 'id'>) => {
     const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
     const newFirm = { ...firm, id: generateId() };
     setStorage(STORAGE_KEYS.FIRMS, [...firms, newFirm]);
+    db.syncFirmToAllSystems(newFirm);
     return newFirm;
   },
 
   updateFirm: (firm: Firm) => {
     const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
     setStorage(STORAGE_KEYS.FIRMS, firms.map(f => f.id === firm.id ? firm : f));
+    db.syncFirmToAllSystems(firm);
   },
 
   deleteFirm: (id: string) => {

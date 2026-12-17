@@ -210,14 +210,13 @@ Projeyi Windows ortamında tek tıkla konsol penceresi olmadan arka planda başl
 
 ---
 
-## 📄 Lisans & Ticari Satış Yasağı
+## Lisans ve Telif Hakkı
 
-Bu proje **[PolyForm Noncommercial License 1.0.0](LICENSE)** ile lisanslanmıştır.
+Bu yazılımın tüm fikri ve mali hakları **Mehmet Emin Sezgin (`szgn_emin`, `m.e.sezgin04@gmail.com`)** tarafına aittir ve **[PolyForm Noncommercial License 1.0.0](LICENSE)** koşulları altında açık kaynak olarak yayınlanmaktadır.
 
-> **TİCARİ SATIŞ VE ÜCRETLİ DAĞITIM YASAĞI:**  
-> Bu yazılım açık kaynak kodludur; herkes tarafından serbestçe incelenebilir, öğrenilebilir, kişisel veya kurum içi operasyonlarda **ücretsiz** olarak çalıştırılabilir ve geliştirilebilir.  
-> Ancak bu yazılımın, kaynak kodlarının veya bu kodlardan türetilen herhangi bir sürümün **doğrudan veya dolaylı olarak ücret karşılığı satılması, pazarlanması, lisanslanması, kiralanması (ücretli SaaS olarak sunulması dahil) veya herhangi bir bedel karşılığında dağıtılması KESİNLİKLE YASAKTIR.**
+> **TİCARİ SATIŞ VE SİSTEME DAHİL EDEREK PAZARLAMA YASAĞI:**
+> Kaynak kodları incelenebilir ve yazarın yazılı izni kapsamındaki ticari olmayan / yetkili kurum içi amaçlarla kullanılabilir. Ancak bu yazılımın, kaynak kodlarının veya türevlerinin **yazılı izin olmaksızın satılması, kiralanması, ücretli SaaS/hizmet olarak sunulması ya da başka bir sisteme dahil edilerek para karşılığı satılması KESİNLİKLE YASAKTIR.**
 
 <div align="center">
-  <sub>Telif Hakkı © 2026 Emin Sezgin. Tüm hakları saklıdır.</sub>
+  <sub>Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) &lt;m.e.sezgin04@gmail.com&gt;. Tüm hakları saklıdır.</sub>
 </div>

@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
 require('dotenv').config();
 
 // Global Hata Yakalayıcılar - Beklenmedik socket/network kopmalarında sunucunun çökmesini engeller
@@ -5028,6 +5029,179 @@ app.post('/api/firms/sync-passive', authenticateToken, async (req, res) => {
     }
 });
 
+// Tek Merkez Uzman & Hekim Listesi (Sevk / Tetkik Sisteminden Çek)
+app.get('/api/personnel/from-tetkik', authenticateToken, async (req, res) => {
+    try {
+        const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
+        const r = await fetch(`${tetkikUrl}/api/internal/personnel`, { signal: AbortSignal.timeout(4000) });
+        if (!r.ok) {
+            return res.json({ success: false, specialists: [], doctors: [] });
+        }
+        const data = await r.json().catch(() => ({}));
+        res.json({
+            success: true,
+            specialists: Array.isArray(data.specialists) ? data.specialists : [],
+            doctors: Array.isArray(data.doctors) ? data.doctors : []
+        });
+    } catch (err) {
+        res.json({ success: false, specialists: [], doctors: [] });
+    }
+});
+
+// İSG-KATİP Toplu Uzman / Hekim / Tehlike Sınıfı Senkronizasyonu (Tetkik → Fatura SQLite, Localhost-only)
+app.post('/api/internal/sync-firms-personnel', requireLocalhost, async (req, res) => {
+    try {
+        const { bySgk = {}, byNormName = {}, byCoreName = {}, doctorNormNames = [] } = req.body || {};
+
+        const normTrAlphaNum = (s) => String(s || '')
+            .replace(/İ/g, 'i').replace(/I/g, 'i').replace(/ı/g, 'i')
+            .replace(/Ş/g, 's').replace(/ş/g, 's')
+            .replace(/Ğ/g, 'g').replace(/ğ/g, 'g')
+            .replace(/Ü/g, 'u').replace(/ü/g, 'u')
+            .replace(/Ö/g, 'o').replace(/ö/g, 'o')
+            .replace(/Ç/g, 'c').replace(/ç/g, 'c')
+            .toLowerCase().replace(/\u0307/g, '')
+            .replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+        const stripLegalSuffixes = (s) => normTrAlphaNum(s)
+            .replace(/\b(sanayi|san|ticaret|tic|limited|ltd|sirketi|sti|anonim|as|ve)\b/g, ' ')
+            .replace(/\s+/g, ' ').trim();
+
+        const VALID_HAZARD = new Set(['Az Tehlikeli', 'Tehlikeli', 'Çok Tehlikeli']);
+        const doctorSet = new Set((Array.isArray(doctorNormNames) ? doctorNormNames : []).map(normTrAlphaNum).filter(Boolean));
+
+        const rows = await db.all('SELECT id, data FROM firms');
+        let matchedFirms = 0;
+        let updatedFirms = 0;
+
+        for (const row of rows) {
+            let firm;
+            try {
+                firm = JSON.parse(row.data);
+            } catch (_) {
+                continue;
+            }
+            if (!firm || typeof firm !== 'object') continue;
+
+            const sgkDigits = String(firm.sgkNumber || '').replace(/\D/g, '');
+            const normName = normTrAlphaNum(firm.name);
+            const coreName = stripLegalSuffixes(firm.name);
+
+            const info =
+                (sgkDigits && bySgk[sgkDigits]) ||
+                (normName && byNormName[normName]) ||
+                (coreName.length >= 6 && byCoreName[coreName]) ||
+                null;
+
+            let changed = false;
+            if (info) {
+                matchedFirms++;
+                if (info.specialist && firm.assignedSpecialist !== info.specialist) {
+                    firm.assignedSpecialist = info.specialist;
+                    changed = true;
+                }
+                if (info.doctor && firm.assignedDoctor !== info.doctor) {
+                    firm.assignedDoctor = info.doctor;
+                    changed = true;
+                }
+                if (info.hazardClass && VALID_HAZARD.has(info.hazardClass) && firm.dangerClass !== info.hazardClass) {
+                    firm.dangerClass = info.hazardClass;
+                    changed = true;
+                }
+            }
+
+            if (firm.assignedSpecialist && doctorSet.has(normTrAlphaNum(firm.assignedSpecialist))) {
+                firm.assignedSpecialist = '';
+                changed = true;
+            }
+
+            if (changed) {
+                await db.run('UPDATE firms SET data = ? WHERE id = ?', [JSON.stringify(firm), row.id]);
+                updatedFirms++;
+            }
+        }
+
+        res.json({ success: true, totalFirms: rows.length, matchedFirms, updatedFirms });
+    } catch (err) {
+        console.error('[Fatura İSG-KATİP Sync] Hata:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// Tek Merkez Firma Kaydı: Fatura'da eklenen/güncellenen firmayı Tetkik/Sevk + ProCertify Sertifika sistemlerine otomatik senkronize et
+app.post('/api/firms/sync-all-systems', authenticateToken, async (req, res) => {
+    try {
+        const {
+            id,
+            name,
+            shortName,
+            dangerClass,
+            hazardClass,
+            assignedDoctor,
+            assignedSpecialist,
+            defaultPaymentMethod,
+            isPassive
+        } = req.body || {};
+
+        const cleanName = String(name || '').trim();
+        if (!cleanName) {
+            return res.status(400).json({ success: false, error: 'Firma adı gereklidir.' });
+        }
+
+        const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
+        const sertifikaUrl = process.env.SERTIFIKA_API_URL || 'http://127.0.0.1:3000';
+
+        const results = {
+            tetkik: { ok: false, status: 'offline' },
+            sertifika: { ok: false, status: 'offline' }
+        };
+
+        // 1. Tetkik / Sevk Sistemine Gönder
+        try {
+            const tRes = await fetch(`${tetkikUrl}/api/internal/firm-sync`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: AbortSignal.timeout(4000),
+                body: JSON.stringify({
+                    id,
+                    name: cleanName,
+                    hazardClass: hazardClass || dangerClass || 'Tehlikeli',
+                    assignedDoctor: assignedDoctor || '',
+                    assignedSpecialist: assignedSpecialist || '',
+                    defaultPaymentMethod: defaultPaymentMethod || 'INVOICE',
+                    isPassive: Boolean(isPassive)
+                })
+            });
+            const tData = await tRes.json().catch(() => ({}));
+            results.tetkik = { ok: tRes.ok && Boolean(tData.success), status: tData.action || (tRes.ok ? 'synced' : 'error') };
+        } catch (err) {
+            console.warn('[Tek Merkez Firma Senkron] Tetkik sunucusuna ulaşılamadı:', err.message);
+        }
+
+        // 2. ProCertify Sertifika Sistemine Gönder (firmayı + otomatik eşleştirmeyi oluşturur)
+        try {
+            const sRes = await fetch(`${sertifikaUrl}/api/internal/firm-sync`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: AbortSignal.timeout(4000),
+                body: JSON.stringify({
+                    id,
+                    name: cleanName,
+                    shortName: shortName || ''
+                })
+            });
+            const sData = await sRes.json().catch(() => ({}));
+            results.sertifika = { ok: sRes.ok && Boolean(sData.success), status: sData.action || (sRes.ok ? 'synced' : 'error') };
+        } catch (err) {
+            console.warn('[Tek Merkez Firma Senkron] Sertifika sunucusuna ulaşılamadı:', err.message);
+        }
+
+        res.json({ success: true, results });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // WhatsApp Dahili Durum (Tetkik Sistemi veya yerel servisler için)
 app.get('/api/whatsapp/internal-status', requireLocalhost, (req, res) => {
     res.json({
@@ -5085,12 +5259,13 @@ app.post('/api/whatsapp/send-external', requireLocalhost, async (req, res) => {
         const jid = `${formattedPhone}@s.whatsapp.net`;
         await waSocket.sendMessage(jid, { text: String(message) });
 
-        // Tetkik mesajını da logla (ancak Fatura Inbox'a karışmaması için system = 'tetkik' olarak işaretle)
+        // Tetkik/Sertifika mesajını da logla (ancak Fatura Inbox'a karışmaması için system = 'tetkik' / 'sertifika_otp' olarak işaretle)
+        const isOtp = system === 'tetkik_admin_otp' || system === 'sertifika_otp';
         await logOutgoingWhatsAppMessage({
             firmId: null,
-            firmName: system === 'tetkik_admin_otp' ? 'Sistem OTP' : 'Tetkik Takip Bildirimi',
+            firmName: system === 'sertifika_otp' ? 'Sertifika OTP' : (system === 'tetkik_admin_otp' ? 'Sistem OTP' : 'Tetkik Takip Bildirimi'),
             phone: formattedPhone,
-            messageType: system === 'tetkik_admin_otp' ? 'OTP' : 'TEXT',
+            messageType: isOtp ? 'OTP' : 'TEXT',
             content: String(message),
             system: system || 'tetkik'
         });
