@@ -1,9 +1,11 @@
+const path = require('path');
+
 module.exports = {
   apps: [
     {
       name: "osgb-fatura",
       script: "server.js",
-      cwd: "C:\\Users\\emins\\Downloads\\osgb-fatura-takip\\osgb-fatura-takip-main",
+      cwd: __dirname,
       env: {
         NODE_ENV: "production",
         NODE_SKIP_PLATFORM_CHECK: "1",
@@ -13,7 +15,7 @@ module.exports = {
     {
       name: "osgb-tetkik",
       script: "dist/server.cjs",
-      cwd: "C:\\Users\\emins\\Downloads\\osgb-fatura-takip\\osgb-fatura-takip-main\\osgb-tetkik-takip",
+      cwd: path.join(__dirname, "osgb-tetkik-takip"),
       env: {
         NODE_ENV: "production",
         NODE_SKIP_PLATFORM_CHECK: "1",

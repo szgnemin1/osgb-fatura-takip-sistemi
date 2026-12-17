@@ -6,7 +6,7 @@
   "main": "public/electron.js",
   "description": "OSGB ve Hizmet Sektörü İçin Hibrit (Masaüstü + Mobil) Finans ve Hakediş Yönetim Sistemi",
   "author": {
-    "name": "Emin Sezgin",
+    "name": "Mehmet Emin Sezgin",
     "email": "m.e.sezgin04@gmail.com"
   },
   "repository": {
