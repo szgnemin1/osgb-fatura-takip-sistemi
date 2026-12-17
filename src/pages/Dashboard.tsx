@@ -213,6 +213,11 @@ const Dashboard = () => {
 
   const generateBoardReport = () => {
     const doc = new jsPDF();
+    doc.setProperties({
+      author: 'Mehmet Emin Sezgin',
+      creator: 'OSGB ProFinans — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+      subject: 'OSGB Finans ve Fatura Çıktısı'
+    });
     const pageWidth = doc.internal.pageSize.width;
     let yPos = 20;
 

@@ -300,6 +300,11 @@ const FirmDetails = () => {
     import('jspdf').then(({ default: jsPDF }) => {
       import('jspdf-autotable').then(() => {
         const doc = new jsPDF();
+        doc.setProperties({
+          author: 'Mehmet Emin Sezgin',
+          creator: 'OSGB ProFinans — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+          subject: 'OSGB Finans ve Fatura Çıktısı'
+        });
         
         // Header
         doc.setFontSize(22);

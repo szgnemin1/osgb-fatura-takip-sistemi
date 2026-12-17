@@ -95,6 +95,11 @@ export const exporter = {
   exportToPDF: (title: string, columns: string[], data: any[], fileName: string) => {
     try {
       const doc = new jsPDF();
+      doc.setProperties({
+        author: 'Mehmet Emin Sezgin',
+        creator: 'OSGB ProFinans — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+        subject: 'OSGB Finans ve Fatura Çıktısı'
+      });
       doc.setFontSize(16);
       doc.text(title, 14, 20);
       doc.setFontSize(10);

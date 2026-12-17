@@ -186,6 +186,11 @@ const Quotes = () => {
     const footerDataUrl = await createHtmlToImage(processedFooter, 800);
 
     const doc = new jsPDF();
+    doc.setProperties({
+      author: 'Mehmet Emin Sezgin',
+      creator: 'OSGB ProFinans — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+      subject: 'OSGB Finans ve Fatura Çıktısı'
+    });
     
     doc.addFileToVFS("Arial.ttf", ARIAL_BASE64);
     doc.addFont("Arial.ttf", "Arial", "normal");

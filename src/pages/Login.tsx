@@ -99,7 +99,7 @@ const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
     };
 
     return (
-        <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+        <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4">
             <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-500">
                 {step === 'credentials' ? (
                     <>
@@ -274,6 +274,9 @@ const Login = ({ onLogin }: { onLogin: (token: string) => void }) => {
                     </>
                 )}
             </div>
+            <p className="mt-4 text-[11px] text-slate-500 text-center">
+                © 2026 Mehmet Emin Sezgin · PolyForm Noncommercial 1.0.0
+            </p>
         </div>
     );
 };

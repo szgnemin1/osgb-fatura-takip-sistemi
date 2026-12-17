@@ -198,6 +198,9 @@ const Sidebar: React.FC<SidebarProps> = ({ isOpen, onClose }) => {
             <span className="font-medium text-[11px]">Destek & İletişim</span>
           </button>
         </div>
+        <div className="px-3 py-1.5 text-[10px] text-slate-500 text-center border-t border-slate-800/70 bg-slate-950/80 shrink-0">
+          © 2026 Mehmet Emin Sezgin
+        </div>
       </div>
     </>
   );
