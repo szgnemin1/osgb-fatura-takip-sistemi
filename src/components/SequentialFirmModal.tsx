@@ -114,7 +114,7 @@ export const SequentialFirmModal: React.FC<SequentialFirmModalProps> = ({
     }));
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.name.trim()) {
       alert("Lütfen firma unvanını giriniz.");
@@ -122,7 +122,7 @@ export const SequentialFirmModal: React.FC<SequentialFirmModalProps> = ({
     }
 
     try {
-      const created = db.addFirm(formData);
+      const created = await db.addFirm(formData);
       onSaveCurrent(created, currentItem.count);
     } catch (err: any) {
       alert("Firma kaydedilirken hata oluştu: " + (err.message || err));

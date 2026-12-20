@@ -990,9 +990,13 @@ const FirmDetails = () => {
           title="Cari Hareket Silme Yetkili Onayı"
           reasonDetail={deleteTxOtpTarget.reasonDetail}
           onClose={() => setDeleteTxOtpTarget(null)}
-          onVerified={() => {
-            db.deleteTransaction(deleteTxOtpTarget.id);
-            setTransactions(prev => prev.filter(t => t.id !== deleteTxOtpTarget.id));
+          onVerified={async () => {
+            try {
+              await db.deleteTransaction(deleteTxOtpTarget.id);
+              setTransactions(prev => prev.filter(t => t.id !== deleteTxOtpTarget.id));
+            } catch (err: any) {
+              alert('Hareket silinemedi: ' + (err?.message || 'Sunucu hatası'));
+            }
           }}
         />
       )}

@@ -109,6 +109,9 @@ const FirmRegistration = () => {
 
   useEffect(() => {
     loadFirms();
+    const unsubscribe = db.subscribe(() => {
+      loadFirms();
+    });
     fetchWithAuth('/api/personnel/from-tetkik')
       .then(r => r.json())
       .then(data => {
@@ -118,6 +121,9 @@ const FirmRegistration = () => {
         }
       })
       .catch(() => {});
+    return () => {
+      unsubscribe();
+    };
   }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
@@ -457,22 +463,47 @@ const FirmRegistration = () => {
       setTimeout(() => setSuccessMessage(''), 8000);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     window.focus();
-    
-    if (isEditing && 'id' in formData) {
-      db.updateFirm(formData as Firm);
-      setSuccessMessage(`${formData.name} güncellendi.`);
-    } else {
-      db.addFirm(formData);
-      setSuccessMessage(`${formData.name} kaydedildi.`);
+
+    const toNum = (v: any) => (v === '' || v === undefined || v === null) ? 0 : (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const normalizedPayload: any = {
+      ...formData,
+      name: String(formData.name || '').trim(),
+      basePersonLimit: toNum(formData.basePersonLimit),
+      baseFee: toNum(formData.baseFee),
+      extraPersonFee: toNum(formData.extraPersonFee),
+      expertPercentage: toNum(formData.expertPercentage),
+      doctorPercentage: toNum(formData.doctorPercentage),
+      yearlyFee: toNum(formData.yearlyFee),
+      tolerancePercentage: toNum(formData.tolerancePercentage),
+      secondaryBaseFee: toNum(formData.secondaryBaseFee),
+      secondaryBasePersonLimit: toNum(formData.secondaryBasePersonLimit),
+      secondaryExtraPersonFee: toNum(formData.secondaryExtraPersonFee),
+    };
+
+    if (!normalizedPayload.name) {
+      alert('Firma adı zorunludur.');
+      return;
     }
-    
-    setFormData(initialFormState);
-    setIsEditing(false);
-    loadFirms();
-    setTimeout(() => setSuccessMessage(''), 3000);
+
+    try {
+      if (isEditing && 'id' in formData) {
+        await db.updateFirm(normalizedPayload as Firm);
+        setSuccessMessage(`${normalizedPayload.name} güncellendi.`);
+      } else {
+        await db.addFirm(normalizedPayload);
+        setSuccessMessage(`${normalizedPayload.name} kaydedildi.`);
+      }
+
+      setFormData(initialFormState);
+      setIsEditing(false);
+      loadFirms();
+      setTimeout(() => setSuccessMessage(''), 3000);
+    } catch (err: any) {
+      alert('Firma kaydedilemedi: ' + (err?.message || 'Sunucu hatası'));
+    }
   };
 
   const handleEdit = (firm: Firm) => {
@@ -489,7 +520,7 @@ const FirmRegistration = () => {
     });
   };
 
-  const handleTogglePassive = (firm: Firm) => {
+  const handleTogglePassive = async (firm: Firm) => {
     const willBePassive = !firm.isPassive;
     const msg = willBePassive
       ? `"${firm.name}" firmasını PASİFE almak istediğinize emin misiniz?\n\nPasife alınan firma artık Fatura Hazırlık, Fiyat Teklifi ve Sevk ekranlarında görünmez. Geçmiş cari hareketleri silinmez; Excel'de gelirse pasif firma uyarısı verilir.`
@@ -501,33 +532,41 @@ const FirmRegistration = () => {
       isPassive: willBePassive,
       passiveDate: willBePassive ? new Date().toISOString() : undefined
     };
-    db.updateFirm(updated);
-    db.syncFirmPassiveToTetkik(firm.id, firm.name, willBePassive);
-    setSuccessMessage(willBePassive ? `"${firm.name}" pasife alındı.` : `"${firm.name}" tekrar aktife alındı.`);
-    setTimeout(() => setSuccessMessage(''), 3000);
-    loadFirms();
+    try {
+      await db.updateFirm(updated);
+      db.syncFirmPassiveToTetkik(firm.id, firm.name, willBePassive);
+      setSuccessMessage(willBePassive ? `"${firm.name}" pasife alındı.` : `"${firm.name}" tekrar aktife alındı.`);
+      setTimeout(() => setSuccessMessage(''), 3000);
+      loadFirms();
+    } catch (err: any) {
+      alert('Firma durumu güncellenemedi: ' + (err?.message || 'Sunucu hatası'));
+    }
   };
 
-  const handleBulkTogglePassive = (makePassive: boolean) => {
+  const handleBulkTogglePassive = async (makePassive: boolean) => {
     if (selectedFirms.length === 0) return;
     const label = makePassive ? 'PASİFE' : 'AKTİFE';
     if (!window.confirm(`Seçili ${selectedFirms.length} firmayı ${label} almak istediğinize emin misiniz?`)) return;
 
     const nowIso = new Date().toISOString();
-    selectedFirms.forEach(id => {
-      const f = existingFirms.find(x => x.id === id);
-      if (!f) return;
-      db.updateFirm({
-        ...f,
-        isPassive: makePassive,
-        passiveDate: makePassive ? nowIso : undefined
-      });
-      db.syncFirmPassiveToTetkik(f.id, f.name, makePassive);
-    });
-    setSelectedFirms([]);
-    setSuccessMessage(`${selectedFirms.length} firma ${makePassive ? 'pasife' : 'aktife'} alındı.`);
-    setTimeout(() => setSuccessMessage(''), 3000);
-    loadFirms();
+    try {
+      for (const id of selectedFirms) {
+        const f = existingFirms.find(x => x.id === id);
+        if (!f) continue;
+        await db.updateFirm({
+          ...f,
+          isPassive: makePassive,
+          passiveDate: makePassive ? nowIso : undefined
+        });
+        db.syncFirmPassiveToTetkik(f.id, f.name, makePassive);
+      }
+      setSelectedFirms([]);
+      setSuccessMessage(`${selectedFirms.length} firma ${makePassive ? 'pasife' : 'aktife'} alındı.`);
+      setTimeout(() => setSuccessMessage(''), 3000);
+      loadFirms();
+    } catch (err: any) {
+      alert('Toplu güncelleme hatası: ' + (err?.message || 'Sunucu hatası'));
+    }
   };
 
   const handleCancelEdit = () => {

@@ -86,28 +86,42 @@ const Preparation = () => {
   });
   const [isSyncingSevkler, setIsSyncingSevkler] = useState(false);
 
-  const persistPrepItems = React.useCallback((nextItems: Record<string, PreparationItem>, immediate = false) => {
+  const pendingChangedIdsRef = useRef<Set<string>>(new Set());
+
+  const persistPrepItems = React.useCallback((nextItems: Record<string, PreparationItem>, immediate = false, changedIds?: string[]): Promise<boolean> => {
     itemsRef.current = nextItems;
+    if (changedIds && changedIds.length > 0) {
+      changedIds.forEach(id => { if (id) pendingChangedIdsRef.current.add(id); });
+    }
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    const doSave = () => {
+    const doSave = async (): Promise<boolean> => {
+      const idsToSend = Array.from(pendingChangedIdsRef.current);
+      pendingChangedIdsRef.current.clear();
+      const targetItems = idsToSend.length > 0
+        ? idsToSend.map(id => itemsRef.current[id]).filter((it): it is PreparationItem => Boolean(it && it.firmId))
+        : Object.values(itemsRef.current).filter((it): it is PreparationItem => Boolean(it && it.firmId));
+      if (targetItems.length === 0) return true;
       isSelfSavingRef.current = true;
       try {
-        db.savePreparationItems(Object.values(itemsRef.current));
+        return await db.upsertPreparationItems(targetItems);
+      } catch (e: any) {
+        console.error('Hazırlık kaydetme hatası:', e);
+        return false;
       } finally {
         isSelfSavingRef.current = false;
       }
     };
     if (immediate) {
-      doSave();
-    } else {
-      saveTimerRef.current = setTimeout(() => {
-        saveTimerRef.current = null;
-        doSave();
-      }, 300);
+      return doSave();
     }
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      doSave();
+    }, 250);
+    return Promise.resolve(true);
   }, []);
 
   const loadData = React.useCallback(() => {
@@ -195,11 +209,13 @@ const Preparation = () => {
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
-        isSelfSavingRef.current = true;
-        try {
-          db.savePreparationItems(Object.values(itemsRef.current));
-        } finally {
-          isSelfSavingRef.current = false;
+        const idsToSend = Array.from(pendingChangedIdsRef.current);
+        pendingChangedIdsRef.current.clear();
+        const targetItems = idsToSend.length > 0
+          ? idsToSend.map(id => itemsRef.current[id]).filter((it): it is PreparationItem => Boolean(it && it.firmId))
+          : Object.values(itemsRef.current).filter((it): it is PreparationItem => Boolean(it && it.firmId));
+        if (targetItems.length > 0) {
+          db.upsertPreparationItems(targetItems).catch(() => {});
         }
       }
     };
@@ -410,7 +426,7 @@ const Preparation = () => {
       }
     };
     setItems(updated);
-    persistPrepItems(updated, false);
+    persistPrepItems(updated, false, [firmId]);
   };
 
   const handleNumericInputChange = (firmId: string, field: 'currentEmployeeCount' | 'extraItemAmount', rawValue: string) => {
@@ -449,7 +465,7 @@ const Preparation = () => {
         }
       };
       setItems(updated);
-      persistPrepItems(updated, true);
+      persistPrepItems(updated, true, [firmId]);
       return;
     }
 
@@ -473,7 +489,7 @@ const Preparation = () => {
       delete next[key];
       return next;
     });
-    persistPrepItems(itemsRef.current, true);
+    persistPrepItems(itemsRef.current, true, [firmId]);
   };
 
   // --- YARDIMCI: TEKİL FİRMA FİYAT HESAPLAMA ---
@@ -1082,15 +1098,17 @@ const Preparation = () => {
         description += ` (Havuz Toplam: ${financials.poolDetails.totalCount} Kişi)`;
     }
 
-    // Ana firma ve bağlı tüm şubelerin sağlık tetkik ID'lerini topla
+    // Ana firma ve bağlı tüm şubelerin sağlık tetkik ID'lerini topla (manuel olarak 0 yapılıp silinenler faturalandı sayılmaz)
     const allExtIds: string[] = [];
-    if (item.externalHealthRecordIds && item.externalHealthRecordIds.length > 0) {
+    const parentCleared = Boolean(item.manualExtraOverride && (Number(item.extraItemAmount) || 0) === 0);
+    if (!parentCleared && item.externalHealthRecordIds && item.externalHealthRecordIds.length > 0) {
         allExtIds.push(...item.externalHealthRecordIds);
     }
     const children = firms.filter(f => f.parentFirmId === firm.id);
     children.forEach(child => {
         const childItem = items[child.id];
-        if (childItem?.externalHealthRecordIds && childItem.externalHealthRecordIds.length > 0) {
+        const childCleared = Boolean(childItem?.manualExtraOverride && (Number(childItem?.extraItemAmount) || 0) === 0);
+        if (!childCleared && childItem?.externalHealthRecordIds && childItem.externalHealthRecordIds.length > 0) {
             allExtIds.push(...childItem.externalHealthRecordIds);
         }
     });
@@ -1127,14 +1145,14 @@ const Preparation = () => {
             }
         });
         setItems(updated);
-        persistPrepItems(updated, true);
+        await persistPrepItems(updated, true, [firm.id, ...children.map(c => c.id)]);
     }
 
     return true;
   };
 
   const handleInvoiceSingle = async (firmId: string) => {
-      persistPrepItems(itemsRef.current, true);
+      await persistPrepItems(itemsRef.current, true, [firmId]);
       const firm = firms.find(f => f.id === firmId);
       if (!firm) return;
       
@@ -1152,7 +1170,7 @@ const Preparation = () => {
   };
 
   const handleInvoiceAll = async () => {
-      persistPrepItems(itemsRef.current, true);
+      await persistPrepItems(itemsRef.current, true);
       const targetFirms = filteredFirms;
       if (targetFirms.length === 0) return alert("Listede (veya seçili grupta) faturalaştırılacak firma yok.");
       
@@ -1205,15 +1223,17 @@ const Preparation = () => {
                   description += ` (Havuz Toplam: ${financials.poolDetails.totalCount} Kişi)`;
               }
 
-              // Ana firma ve şubelerinin tetkik ID'lerini topla
+              // Ana firma ve şubelerinin tetkik ID'lerini topla (manuel olarak 0 yapılıp silinenler faturalandı sayılmaz)
               const firmExtIds: string[] = [];
-              if (item.externalHealthRecordIds && item.externalHealthRecordIds.length > 0) {
+              const parentCleared = Boolean(item.manualExtraOverride && (Number(item.extraItemAmount) || 0) === 0);
+              if (!parentCleared && item.externalHealthRecordIds && item.externalHealthRecordIds.length > 0) {
                   firmExtIds.push(...item.externalHealthRecordIds);
               }
               const children = firms.filter(f => f.parentFirmId === firm.id);
               children.forEach(child => {
                   const childItem = items[child.id];
-                  if (childItem?.externalHealthRecordIds && childItem.externalHealthRecordIds.length > 0) {
+                  const childCleared = Boolean(childItem?.manualExtraOverride && (Number(childItem?.extraItemAmount) || 0) === 0);
+                  if (!childCleared && childItem?.externalHealthRecordIds && childItem.externalHealthRecordIds.length > 0) {
                       firmExtIds.push(...childItem.externalHealthRecordIds);
                   }
                   if (updatedPrepItems[child.id]) {
@@ -1265,7 +1285,7 @@ const Preparation = () => {
               db.markExternalHealthServicesAsBilled(extIdsToBill);
           }
           setItems(updatedPrepItems);
-          persistPrepItems(updatedPrepItems, true);
+          await persistPrepItems(updatedPrepItems, true);
 
           // Toplu olarak atomic şekilde ekle ve doğrudan sunucuya yazılmasını bekle
           await db.addTransactionsBulk(newTransactions);

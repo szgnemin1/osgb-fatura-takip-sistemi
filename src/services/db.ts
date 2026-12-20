@@ -48,6 +48,20 @@ export const fetchWithAuth = async (url: string, options: RequestInit = {}) => {
 
 let activePersistPromise: Promise<boolean> | null = null;
 let pendingPersistQueued = false;
+let pendingLocalWriteCount = 0;
+let deferredInitRequested = false;
+
+const beginLocalWrite = () => {
+    pendingLocalWriteCount++;
+};
+
+const endLocalWrite = () => {
+    pendingLocalWriteCount = Math.max(0, pendingLocalWriteCount - 1);
+    if (pendingLocalWriteCount === 0 && !saveTimeout && !activePersistPromise && deferredInitRequested) {
+        deferredInitRequested = false;
+        db.initData(true);
+    }
+};
 
 const persistData = async (): Promise<boolean> => {
     if (activePersistPromise) {
@@ -55,7 +69,7 @@ const persistData = async (): Promise<boolean> => {
         return activePersistPromise;
     }
 
-        activePersistPromise = (async () => {
+    activePersistPromise = (async () => {
         try {
             const fullData: any = {};
             Object.values(STORAGE_KEYS).forEach(k => {
@@ -63,20 +77,28 @@ const persistData = async (): Promise<boolean> => {
                 if (item) fullData[k] = item;
             });
 
-            await fetchWithAuth('/api/save', {
+            const resp = await fetchWithAuth('/api/save', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(fullData)
             });
+            if (!resp.ok) {
+                const errText = await resp.text().catch(() => '');
+                console.error("Sunucuya kayıt reddedildi:", resp.status, errText);
+                return false;
+            }
             return true;
         } catch (e) {
             console.error("Sunucuya kayıt hatası:", e);
             return false;
         } finally {
-                        activePersistPromise = null;
+            activePersistPromise = null;
             if (pendingPersistQueued) {
                 pendingPersistQueued = false;
                 persistData();
+            } else if (pendingLocalWriteCount === 0 && !saveTimeout && deferredInitRequested) {
+                deferredInitRequested = false;
+                db.initData(true);
             }
         }
     })();
@@ -112,6 +134,10 @@ export const db = {
 
   // VERİTABANI BAŞLATMA (Sadece Web / Sunucu Uyumlu)
   initData: async (forceSync = false): Promise<boolean> => {
+    if (!forceSync && (pendingLocalWriteCount > 0 || saveTimeout || activePersistPromise)) {
+        deferredInitRequested = true;
+        return false;
+    }
     try {
         let parsedData: any = null;
 
@@ -121,31 +147,11 @@ export const db = {
             parsedData = await response.json();
         }
 
-        // LocalStorage'ı güncelle (Yerel PENDING faturaları koruyarak birleştir)
+        // LocalStorage'ı sunucu gerçeğiyle güncelle (zombi PENDING diriltmesi engellenir)
         if (parsedData && Object.keys(parsedData).length > 0) {
-            Object.keys(parsedData).forEach(key => { 
+            Object.keys(parsedData).forEach(key => {
                 if (!parsedData[key]) return;
-
-                if (key === STORAGE_KEYS.TRANSACTIONS) {
-                    const localStr = localStorage.getItem(STORAGE_KEYS.TRANSACTIONS);
-                    if (localStr) {
-                        try {
-                            const localTrans: any[] = JSON.parse(localStr);
-                            const serverTrans: any[] = JSON.parse(parsedData[key]);
-                            const serverIdMap = new Map(serverTrans.map(t => [t.id, t]));
-                            
-                            // Sunucuda henüz olmayan yerel PENDING faturaları koru (ezilip silinmesini önle)
-                            const localPendingToKeep = localTrans.filter(lt => !serverIdMap.has(lt.id) && lt.status === 'PENDING');
-                            const merged = [...serverTrans, ...localPendingToKeep];
-                            localStorage.setItem(key, JSON.stringify(merged));
-                            return;
-                        } catch (err) {
-                            console.error('Transactions merge error:', err);
-                        }
-                    }
-                }
-                
-                localStorage.setItem(key, parsedData[key]); 
+                localStorage.setItem(key, parsedData[key]);
             });
             notifyListeners();
             return true;
@@ -184,18 +190,55 @@ export const db = {
     }).catch(() => {});
   },
 
-  addFirm: (firm: Omit<Firm, 'id'>) => {
-    const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
-    const newFirm = { ...firm, id: generateId() };
-    setStorage(STORAGE_KEYS.FIRMS, [...firms, newFirm]);
-    db.syncFirmToAllSystems(newFirm);
-    return newFirm;
+  addFirm: async (firm: Omit<Firm, 'id'>): Promise<Firm> => {
+    const newFirm: Firm = { ...firm, id: generateId() };
+    beginLocalWrite();
+    try {
+      const resp = await fetchWithAuth('/api/firms/upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ firm: newFirm })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.success) {
+        throw new Error(data?.error || 'Firma sunucuya kaydedilemedi.');
+      }
+      const savedFirm: Firm = data.firm || newFirm;
+      const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
+      localStorage.setItem(STORAGE_KEYS.FIRMS, JSON.stringify([...firms.filter(f => f.id !== savedFirm.id), savedFirm]));
+      notifyListeners();
+      db.syncFirmToAllSystems(savedFirm);
+      return savedFirm;
+    } finally {
+      endLocalWrite();
+    }
   },
 
-  updateFirm: (firm: Firm) => {
-    const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
-    setStorage(STORAGE_KEYS.FIRMS, firms.map(f => f.id === firm.id ? firm : f));
-    db.syncFirmToAllSystems(firm);
+  updateFirm: async (firm: Firm): Promise<Firm> => {
+    beginLocalWrite();
+    try {
+      const resp = await fetchWithAuth('/api/firms/upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ firm })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.success) {
+        throw new Error(data?.error || 'Firma güncellemesi sunucuya kaydedilemedi.');
+      }
+      const savedFirm: Firm = data.firm || firm;
+      const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
+      const exists = firms.some(f => f.id === savedFirm.id);
+      const nextFirms = exists
+        ? firms.map(f => f.id === savedFirm.id ? savedFirm : f)
+        : [...firms, savedFirm];
+      localStorage.setItem(STORAGE_KEYS.FIRMS, JSON.stringify(nextFirms));
+      notifyListeners();
+      db.syncFirmToAllSystems(savedFirm);
+      return savedFirm;
+    } finally {
+      endLocalWrite();
+    }
   },
 
   deleteFirm: (id: string) => {
@@ -358,40 +401,57 @@ export const db = {
     }
   },
 
-  deleteTransaction: (id: string) => {
-    const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
-    const toDelete = transactions.find(t => t.id === id);
-    if (toDelete?.calculatedDetails?.externalHealthRecordIds) {
-        db.markExternalHealthServicesAsUnbilled(toDelete.calculatedDetails.externalHealthRecordIds);
-    }
-    setStorage(STORAGE_KEYS.TRANSACTIONS, transactions.filter(t => t.id !== id));
-    if (!isElectron) {
-      fetchWithAuth('/api/transactions/delete', {
+  deleteTransaction: async (id: string): Promise<void> => {
+    beginLocalWrite();
+    try {
+      const resp = await fetchWithAuth('/api/transactions/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id })
-      }).catch(() => {});
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.success) {
+        throw new Error(data?.error || 'Fatura sunucudan silinemedi.');
+      }
+      const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(transactions.filter(t => t.id !== id)));
+      const unbilledIds: string[] = Array.isArray(data.unbilledHealthIds) ? data.unbilledHealthIds : [];
+      if (unbilledIds.length > 0) {
+        const services = getStorage<any[]>(STORAGE_KEYS.EXTERNAL_HEALTH, []);
+        const updatedServices = services.map(s => unbilledIds.includes(s.id) ? { ...s, isBilled: false } : s);
+        localStorage.setItem(STORAGE_KEYS.EXTERNAL_HEALTH, JSON.stringify(updatedServices));
+      }
+      notifyListeners();
+    } finally {
+      endLocalWrite();
     }
   },
 
-  deleteTransactionsBulk: (ids: string[]) => {
-    const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
-    const extIdsToUnbill: string[] = [];
-    transactions.forEach(t => {
-        if (ids.includes(t.id) && t.calculatedDetails?.externalHealthRecordIds) {
-            extIdsToUnbill.push(...t.calculatedDetails.externalHealthRecordIds);
-        }
-    });
-    if (extIdsToUnbill.length > 0) {
-        db.markExternalHealthServicesAsUnbilled(extIdsToUnbill);
-    }
-    setStorage(STORAGE_KEYS.TRANSACTIONS, transactions.filter(t => !ids.includes(t.id)));
-    if (!isElectron) {
-      fetchWithAuth('/api/transactions/delete', {
+  deleteTransactionsBulk: async (ids: string[]): Promise<void> => {
+    if (!ids || ids.length === 0) return;
+    beginLocalWrite();
+    try {
+      const resp = await fetchWithAuth('/api/transactions/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids })
-      }).catch(() => {});
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.success) {
+        throw new Error(data?.error || 'Faturalar sunucudan silinemedi.');
+      }
+      const idSet = new Set(ids);
+      const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(transactions.filter(t => !idSet.has(t.id))));
+      const unbilledIds: string[] = Array.isArray(data.unbilledHealthIds) ? data.unbilledHealthIds : [];
+      if (unbilledIds.length > 0) {
+        const services = getStorage<any[]>(STORAGE_KEYS.EXTERNAL_HEALTH, []);
+        const updatedServices = services.map(s => unbilledIds.includes(s.id) ? { ...s, isBilled: false } : s);
+        localStorage.setItem(STORAGE_KEYS.EXTERNAL_HEALTH, JSON.stringify(updatedServices));
+      }
+      notifyListeners();
+    } finally {
+      endLocalWrite();
     }
   },
 
@@ -449,6 +509,31 @@ export const db = {
   getPreparationItems: (): PreparationItem[] => getStorage<PreparationItem[]>(STORAGE_KEYS.PREPARATION, []),
   
   savePreparationItems: (items: PreparationItem[]) => { setStorage(STORAGE_KEYS.PREPARATION, items); },
+
+  upsertPreparationItems: async (itemsToUpsert: PreparationItem[]): Promise<boolean> => {
+    if (!itemsToUpsert || itemsToUpsert.length === 0) return true;
+    beginLocalWrite();
+    try {
+      const resp = await fetchWithAuth('/api/preparation/upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: itemsToUpsert })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.success) {
+        throw new Error(data?.error || 'Hazırlık verisi sunucuya kaydedilemedi.');
+      }
+      const current = getStorage<PreparationItem[]>(STORAGE_KEYS.PREPARATION, []);
+      const map = new Map<string, PreparationItem>();
+      current.forEach(it => { if (it?.firmId) map.set(it.firmId, it); });
+      itemsToUpsert.forEach(it => { if (it?.firmId) map.set(it.firmId, it); });
+      localStorage.setItem(STORAGE_KEYS.PREPARATION, JSON.stringify(Array.from(map.values())));
+      notifyListeners();
+      return true;
+    } finally {
+      endLocalWrite();
+    }
+  },
 
   getExternalHealthServices: () => getStorage<any[]>(STORAGE_KEYS.EXTERNAL_HEALTH, []),
 
@@ -1254,6 +1339,13 @@ export const db = {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Ayarlar kaydedilemedi.');
+    try {
+      const currentSettings = getStorage<any>(STORAGE_KEYS.GLOBAL_SETTINGS, {});
+      currentSettings.managerPhone = data.managerPhone ?? managerPhone;
+      currentSettings.reconciliationManagerPhone = data.managerPhone ?? managerPhone;
+      localStorage.setItem(STORAGE_KEYS.GLOBAL_SETTINGS, JSON.stringify(currentSettings));
+      notifyListeners();
+    } catch (_) {}
     return data;
   },
 

@@ -1816,20 +1816,37 @@ app.post('/api/save', authenticateToken, async (req, res) => {
             if (!Array.isArray(arr)) throw new Error('Geçersiz liste formatı');
             const incomingIds = [];
             
-            const insertStmt = await db.prepare(`INSERT OR REPLACE INTO ${tableName} (${idField}, data) VALUES (?, ?)`);
-            for (const item of arr) {
-                if (item && item[idField]) {
-                    if (!validateItemBounds(tableName, item)) {
-                        await insertStmt.finalize();
-                        const err = new Error(`Geçersiz sayısal değer tespit edildi (${tableName}).`);
-                        err.statusCode = 400;
-                        throw err;
+            if (tableName === 'transactions') {
+                const insertStmt = await db.prepare(`INSERT OR REPLACE INTO transactions (id, firmId, data) VALUES (?, ?, ?)`);
+                for (const item of arr) {
+                    if (item && item[idField]) {
+                        if (!validateItemBounds(tableName, item)) {
+                            await insertStmt.finalize();
+                            const err = new Error(`Geçersiz sayısal değer tespit edildi (${tableName}).`);
+                            err.statusCode = 400;
+                            throw err;
+                        }
+                        incomingIds.push(item[idField]);
+                        await insertStmt.run(item[idField], item.firmId || null, JSON.stringify(item));
                     }
-                    incomingIds.push(item[idField]);
-                    await insertStmt.run(item[idField], JSON.stringify(item));
                 }
+                await insertStmt.finalize();
+            } else {
+                const insertStmt = await db.prepare(`INSERT OR REPLACE INTO ${tableName} (${idField}, data) VALUES (?, ?)`);
+                for (const item of arr) {
+                    if (item && item[idField]) {
+                        if (!validateItemBounds(tableName, item)) {
+                            await insertStmt.finalize();
+                            const err = new Error(`Geçersiz sayısal değer tespit edildi (${tableName}).`);
+                            err.statusCode = 400;
+                            throw err;
+                        }
+                        incomingIds.push(item[idField]);
+                        await insertStmt.run(item[idField], JSON.stringify(item));
+                    }
+                }
+                await insertStmt.finalize();
             }
-            await insertStmt.finalize();
             
             // Gelen listede OLMAYAN kayıtları SQLite'tan sil (Çünkü frontend tüm listeyi gönderiyor)
             if (allowDelete) {
@@ -1858,7 +1875,26 @@ app.post('/api/save', authenticateToken, async (req, res) => {
         await upsertTable('osgb_external_health', 'external_health', 'id', false);
 
         if (newData.osgb_global_settings) {
-            await db.run(`INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)`, newData.osgb_global_settings);
+            let incomingSettings = {};
+            try {
+                incomingSettings = typeof newData.osgb_global_settings === 'string'
+                    ? JSON.parse(newData.osgb_global_settings)
+                    : newData.osgb_global_settings;
+            } catch (_) {
+                incomingSettings = {};
+            }
+            const existingRow = await db.get(`SELECT data FROM global_settings WHERE id = 1`);
+            let existingSettings = {};
+            try { if (existingRow?.data) existingSettings = JSON.parse(existingRow.data); } catch (_) {}
+
+            const mergedSettings = { ...existingSettings, ...incomingSettings };
+            if (incomingSettings.managerPhone === undefined && existingSettings.managerPhone !== undefined) {
+                mergedSettings.managerPhone = existingSettings.managerPhone;
+            }
+            if (incomingSettings.reconciliationManagerPhone === undefined && existingSettings.reconciliationManagerPhone !== undefined) {
+                mergedSettings.reconciliationManagerPhone = existingSettings.reconciliationManagerPhone;
+            }
+            await db.run(`INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)`, JSON.stringify(mergedSettings));
         }
 
         await db.run('COMMIT');
@@ -1892,10 +1928,10 @@ app.post('/api/transactions/bulk', authenticateToken, async (req, res) => {
             }
         }
         await db.run('BEGIN IMMEDIATE TRANSACTION');
-        const insertStmt = await db.prepare('INSERT OR REPLACE INTO transactions (id, data) VALUES (?, ?)');
+        const insertStmt = await db.prepare('INSERT OR REPLACE INTO transactions (id, firmId, data) VALUES (?, ?, ?)');
         for (const t of transactions) {
             if (t.id) {
-                await insertStmt.run(t.id, JSON.stringify(t));
+                await insertStmt.run(t.id, t.firmId || null, JSON.stringify(t));
             }
         }
         await insertStmt.finalize();
@@ -1910,29 +1946,147 @@ app.post('/api/transactions/bulk', authenticateToken, async (req, res) => {
     }
 });
 
-// 3.2 API: Fatura Silme (Tekil veya Toplu - Admin Only)
-app.post('/api/transactions/delete', authenticateToken, requireAdmin, async (req, res) => {
+// 3.2 API: Fatura Silme (PENDING taslaklar tüm yetkili kullanıcılar; APPROVED faturalar yalnızca Admin)
+app.post('/api/transactions/delete', authenticateToken, async (req, res) => {
     try {
         const { id, ids } = req.body;
         const targetIds = ids && Array.isArray(ids) ? ids : (id ? [id] : []);
         if (targetIds.length === 0) return res.status(400).json({ error: 'ID belirtilmedi' });
 
         await db.run('BEGIN IMMEDIATE TRANSACTION');
-        const delStmt = await db.prepare('DELETE FROM transactions WHERE id = ?');
+        const isAdmin = req.user && req.user.role === 'admin';
+        const healthIdsToUnbill = new Set();
+        let deletedCount = 0;
+
         for (const tId of targetIds) {
-            await delStmt.run(tId);
+            const row = await db.get('SELECT id, data FROM transactions WHERE id = ?', tId);
+            if (!row) continue;
+            let txData = {};
+            try { txData = JSON.parse(row.data); } catch (_) {}
+            const txStatus = txData.status || 'APPROVED';
+            if (txStatus === 'APPROVED' && !isAdmin) {
+                await db.run('ROLLBACK');
+                return res.status(403).json({ error: 'Onaylı faturaları yalnızca yönetici silebilir.' });
+            }
+            const extIds = txData?.calculatedDetails?.externalHealthRecordIds;
+            if (Array.isArray(extIds)) {
+                extIds.forEach(hid => { if (hid) healthIdsToUnbill.add(hid); });
+            }
+            await db.run('DELETE FROM transactions WHERE id = ?', tId);
+            deletedCount++;
         }
-        await delStmt.finalize();
+
+        const unbilledHealthIds = Array.from(healthIdsToUnbill);
+        for (const hId of unbilledHealthIds) {
+            const hRow = await db.get('SELECT data FROM external_health WHERE id = ?', hId);
+            if (hRow) {
+                try {
+                    const hItem = JSON.parse(hRow.data);
+                    hItem.isBilled = false;
+                    await db.run('UPDATE external_health SET data = ? WHERE id = ?', JSON.stringify(hItem), hId);
+                } catch (_) {}
+            }
+        }
         await db.run('COMMIT');
 
-        await logAuditEvent(req, 'TRANSACTIONS_DELETED', { count: targetIds.length, ids: targetIds }, 'SUCCESS');
+        await logAuditEvent(req, 'TRANSACTIONS_DELETED', { count: deletedCount, ids: targetIds, unbilledHealthCount: unbilledHealthIds.length }, 'SUCCESS');
 
         io.emit('db_updated');
-        res.json({ success: true, deletedCount: targetIds.length });
+        res.json({ success: true, deletedCount, unbilledHealthIds });
     } catch (e) {
         try { await db.run('ROLLBACK'); } catch (_) {}
         console.error('Fatura silme hatası:', e);
         res.status(500).json({ error: 'Silme hatası' });
+    }
+});
+
+// 3.2.1 API: Tekil Firma Ekle/Güncelle (Atomik)
+app.post('/api/firms/upsert', authenticateToken, async (req, res) => {
+    try {
+        const rawFirm = (req.body && req.body.firm) ? req.body.firm : req.body;
+        if (!rawFirm || typeof rawFirm !== 'object' || !rawFirm.id || !String(rawFirm.name || '').trim()) {
+            return res.status(400).json({ error: 'Geçerli firma ID ve firma adı zorunludur.' });
+        }
+
+        const numericNorm = (v) => (v === '' || v === undefined || v === null) ? 0 : Number(v);
+        const isSafeMoney = (v) => Number.isFinite(v) && v >= 0 && v <= 100000000;
+        const isSafeCount = (v) => Number.isFinite(v) && v >= 0 && v <= 100000;
+
+        const baseFee = numericNorm(rawFirm.baseFee);
+        const extraPersonFee = numericNorm(rawFirm.extraPersonFee);
+        const yearlyFee = numericNorm(rawFirm.yearlyFee);
+        const basePersonLimit = numericNorm(rawFirm.basePersonLimit);
+
+        if (!isSafeMoney(baseFee) || !isSafeMoney(extraPersonFee) || !isSafeMoney(yearlyFee) || !isSafeCount(basePersonLimit)) {
+            return res.status(400).json({ error: 'Firma ücret veya kişi limiti geçersiz aralıkta.' });
+        }
+
+        const cleanFirm = {
+            ...rawFirm,
+            name: String(rawFirm.name).trim(),
+            baseFee,
+            extraPersonFee,
+            yearlyFee,
+            basePersonLimit
+        };
+
+        await db.run('INSERT OR REPLACE INTO firms (id, data) VALUES (?, ?)', cleanFirm.id, JSON.stringify(cleanFirm));
+        io.emit('db_updated');
+        res.json({ success: true, firm: cleanFirm });
+    } catch (e) {
+        console.error('Firma kaydetme hatası:', e);
+        res.status(500).json({ error: 'Firma kaydedilemedi: ' + e.message });
+    }
+});
+
+// 3.2.2 API: Hazırlık Satırı Ekle/Güncelle (Atomik Tekil veya Toplu)
+app.post('/api/preparation/upsert', authenticateToken, async (req, res) => {
+    try {
+        const list = Array.isArray(req.body?.items)
+            ? req.body.items
+            : (req.body?.item ? [req.body.item] : []);
+        if (list.length === 0) {
+            return res.status(400).json({ error: 'Kaydedilecek hazırlık kaydı belirtilmedi.' });
+        }
+
+        const isSafeMoney = (v) => Number.isFinite(v) && v >= 0 && v <= 100000000;
+        const isSafeCount = (v) => Number.isFinite(v) && v >= 0 && v <= 100000;
+
+        await db.run('BEGIN IMMEDIATE TRANSACTION');
+        const upsertStmt = await db.prepare('INSERT OR REPLACE INTO preparation (firmId, data) VALUES (?, ?)');
+        let count = 0;
+
+        for (const rawItem of list) {
+            if (!rawItem || typeof rawItem !== 'object' || !rawItem.firmId) continue;
+            const currentEmployeeCount = (rawItem.currentEmployeeCount === '' || rawItem.currentEmployeeCount === undefined || rawItem.currentEmployeeCount === null)
+                ? 0 : Number(rawItem.currentEmployeeCount);
+            const extraItemAmount = (rawItem.extraItemAmount === '' || rawItem.extraItemAmount === undefined || rawItem.extraItemAmount === null)
+                ? 0 : Number(rawItem.extraItemAmount);
+
+            if (!isSafeCount(currentEmployeeCount) || !isSafeMoney(extraItemAmount)) {
+                await upsertStmt.finalize();
+                await db.run('ROLLBACK');
+                return res.status(400).json({ error: 'Geçersiz çalışan sayısı veya sağlık tutarı.' });
+            }
+
+            const cleanItem = {
+                ...rawItem,
+                currentEmployeeCount,
+                extraItemAmount
+            };
+            await upsertStmt.run(cleanItem.firmId, JSON.stringify(cleanItem));
+            count++;
+        }
+
+        await upsertStmt.finalize();
+        await db.run('COMMIT');
+
+        io.emit('db_updated');
+        res.json({ success: true, count });
+    } catch (e) {
+        try { await db.run('ROLLBACK'); } catch (_) {}
+        console.error('Hazırlık kaydetme hatası:', e);
+        res.status(500).json({ error: 'Hazırlık kaydedilemedi: ' + e.message });
     }
 });
 
@@ -1953,9 +2107,9 @@ app.post('/api/firms/delete', authenticateToken, requireAdmin, async (req, res) 
         await delStmt.finalize();
 
         // 2. Kaskad: Bu firmalara ait faturaları (transactions) sil
-        const delTransStmt = await db.prepare('DELETE FROM transactions WHERE firmId = ?');
+        const delTransStmt = await db.prepare("DELETE FROM transactions WHERE firmId = ? OR json_extract(data, '$.firmId') = ?");
         for (const fId of targetIds) {
-            await delTransStmt.run(fId);
+            await delTransStmt.run(fId, fId);
         }
         await delTransStmt.finalize();
 
@@ -1968,7 +2122,7 @@ app.post('/api/firms/delete', authenticateToken, requireAdmin, async (req, res) 
 
         // 4. Kaskad: Varsa tetkik eşleştirme kayıtlarını sil
         try {
-            const delMapStmt = await db.prepare('DELETE FROM tetkik_firm_mappings WHERE firm_id = ?');
+            const delMapStmt = await db.prepare('DELETE FROM tetkik_firm_mappings WHERE target_firm_id = ?');
             for (const fId of targetIds) {
                 await delMapStmt.run(fId);
             }
@@ -2081,7 +2235,7 @@ app.post('/api/transactions/approve', authenticateToken, async (req, res) => {
         }
 
         await db.run('BEGIN IMMEDIATE TRANSACTION');
-        const updateStmt = await db.prepare('INSERT OR REPLACE INTO transactions (id, data) VALUES (?, ?)');
+        const updateStmt = await db.prepare('INSERT OR REPLACE INTO transactions (id, firmId, data) VALUES (?, ?, ?)');
 
         for (const targetId of targetIds) {
             const existing = await db.get('SELECT data FROM transactions WHERE id = ?', targetId);
@@ -2093,7 +2247,7 @@ app.post('/api/transactions/approve', authenticateToken, async (req, res) => {
                 t = { ...transaction, status: 'APPROVED' };
             }
             if (t) {
-                await updateStmt.run(targetId, JSON.stringify(t));
+                await updateStmt.run(targetId, t.firmId || null, JSON.stringify(t));
                 io.emit('transaction_approved', { id: targetId });
             }
         }
@@ -6469,6 +6623,7 @@ app.post('/api/reconciliation/settings', authenticateToken, requireAdmin, async 
 
         await db.run("INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)", [JSON.stringify(globalSettings)]);
         await logAuditEvent(req, 'RECONCILIATION_SETTINGS_UPDATED', { managerPhone: cleanPhone }, 'SUCCESS');
+        io.emit('db_updated');
         res.json({ success: true, managerPhone: cleanPhone });
     } catch (e) {
         res.status(500).json({ error: e.message });

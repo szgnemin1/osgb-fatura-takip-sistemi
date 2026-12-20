@@ -384,10 +384,14 @@ const Invoices: React.FC = () => {
     }
   };
 
-  const handleDeleteSingle = (id: string, firmName: string) => {
+  const handleDeleteSingle = async (id: string, firmName: string) => {
     window.focus();
     if (window.confirm(`"${firmName}" faturası taslaklardan silinecek. Emin misiniz?`)) {
-      db.deleteTransaction(id);
+      try {
+        await db.deleteTransaction(id);
+      } catch (e: any) {
+        alert(e?.message || 'Fatura silinemedi.');
+      }
     }
   };
 
@@ -407,12 +411,16 @@ const Invoices: React.FC = () => {
     }
   };
 
-  const handleBulkDelete = () => {
+  const handleBulkDelete = async () => {
     window.focus();
     if (selectedIds.length === 0) return;
     if (window.confirm(`Seçilen ${selectedIds.length} adet faturayı silmek istediğinize emin misiniz?`)) {
-      db.deleteTransactionsBulk(selectedIds);
-      setSelectedIds([]);
+      try {
+        await db.deleteTransactionsBulk(selectedIds);
+        setSelectedIds([]);
+      } catch (e: any) {
+        alert(e?.message || 'Faturalar silinemedi.');
+      }
     }
   };
 
