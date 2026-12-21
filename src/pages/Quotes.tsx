@@ -5,9 +5,18 @@ import { trIncludes } from '../utils/turkishSearch';
 import { Firm, PricingModel, GlobalSettings } from '../types';
 import { FileSignature, Search, Download, Settings, X, Save, CheckCircle, Clock, TrendingUp, Percent, Filter, Send, Mail, MessageSquare, Loader2 } from 'lucide-react';
 import { COMPANY_LOGO_BASE64 } from '../assets/logoBase64';
-import { ARIAL_BASE64 } from '../assets/arialBase64';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
+
+let cachedArialBase64: string | null = null;
+const loadArialBase64 = async (): Promise<string> => {
+  if (!cachedArialBase64) {
+    const r = await fetch('./arialBase64.txt');
+    if (!r.ok) throw new Error('Arial font dosyası yüklenemedi.');
+    cachedArialBase64 = (await r.text()).trim();
+  }
+  return cachedArialBase64;
+};
 import { toPng } from 'html-to-image';
 
 interface QuoteItem {
@@ -192,7 +201,8 @@ const Quotes = () => {
       subject: 'OSGB Finans ve Fatura Çıktısı'
     });
     
-    doc.addFileToVFS("Arial.ttf", ARIAL_BASE64);
+    const arialB64 = await loadArialBase64();
+    doc.addFileToVFS("Arial.ttf", arialB64);
     doc.addFont("Arial.ttf", "Arial", "normal");
     doc.addFont("Arial.ttf", "Arial", "bold"); 
     
