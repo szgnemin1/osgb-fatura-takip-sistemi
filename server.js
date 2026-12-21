@@ -237,7 +237,10 @@ async function loadTetkikReferrals() {
 
     const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
     try {
-        const resp = await fetch(`${tetkikUrl}/api/internal/referrals`, { signal: AbortSignal.timeout(5000) });
+        const resp = await fetch(`${tetkikUrl}/api/internal/referrals`, {
+            headers: getInternalHeaders(),
+            signal: AbortSignal.timeout(5000)
+        });
         if (resp.ok) {
             const data = await resp.json();
             if (Array.isArray(data.referrals)) {
@@ -5168,13 +5171,30 @@ app.post('/api/whatsapp/disconnect', authenticateToken, requireAdmin, async (req
     }
 });
 
-// Sadece aynı makineden (localhost) gelen isteklere izin ver - Tetkik köprüsü için
+function getInternalHeaders(extra = {}) {
+    const key = process.env.INTERNAL_API_KEY ? String(process.env.INTERNAL_API_KEY).trim() : '';
+    return {
+        ...extra,
+        ...(key ? { 'X-Internal-Api-Key': key } : {})
+    };
+}
+
+// Sadece aynı makineden (localhost) ve geçerli X-Internal-Api-Key ile gelen isteklere izin ver
 function requireLocalhost(req, res, next) {
-    const ip = String(req.socket?.remoteAddress || '');
-    const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+    const remoteIp = String(req.socket?.remoteAddress || '');
+    const isLocal = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
     const forwarded = req.headers['x-forwarded-for'];
     if (!isLocal || forwarded) {
         return res.status(403).json({ success: false, error: 'Bu uç nokta yalnızca yerel servisler içindir.' });
+    }
+    const expectedKey = process.env.INTERNAL_API_KEY ? String(process.env.INTERNAL_API_KEY).trim() : '';
+    if (expectedKey) {
+        const providedKey = String(req.headers['x-internal-api-key'] || '').trim();
+        const a = Buffer.from(providedKey);
+        const b = Buffer.from(expectedKey);
+        if (!providedKey || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+            return res.status(401).json({ success: false, error: 'Geçersiz veya eksik X-Internal-Api-Key.' });
+        }
     }
     next();
 }
@@ -5187,7 +5207,7 @@ app.post('/api/firms/sync-passive', authenticateToken, async (req, res) => {
         try {
             await fetch(`${tetkikUrl}/api/internal/firm-passive-sync`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
                 signal: AbortSignal.timeout(4000),
                 body: JSON.stringify({ firmId, firmName, isPassive: Boolean(isPassive) })
             });
@@ -5222,7 +5242,10 @@ app.get('/api/personnel/from-tetkik', authenticateToken, async (req, res) => {
     // 1. Birincil kaynak: Tetkik HTTP köprüsü (:4000)
     try {
         const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
-        const r = await fetch(`${tetkikUrl}/api/internal/personnel`, { signal: AbortSignal.timeout(4000) });
+        const r = await fetch(`${tetkikUrl}/api/internal/personnel`, {
+            headers: getInternalHeaders(),
+            signal: AbortSignal.timeout(4000)
+        });
         if (r.ok) {
             const data = await r.json().catch(() => ({}));
             const specialists = cleanUniqueSorted(Array.isArray(data.specialists) ? data.specialists : []);
@@ -5397,7 +5420,7 @@ app.post('/api/firms/sync-all-systems', authenticateToken, async (req, res) => {
         try {
             const tRes = await fetch(`${tetkikUrl}/api/internal/firm-sync`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
                 signal: AbortSignal.timeout(4000),
                 body: JSON.stringify({
                     id,
@@ -5419,7 +5442,7 @@ app.post('/api/firms/sync-all-systems', authenticateToken, async (req, res) => {
         try {
             const sRes = await fetch(`${sertifikaUrl}/api/internal/firm-sync`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: getInternalHeaders({ 'Content-Type': 'application/json' }),
                 signal: AbortSignal.timeout(4000),
                 body: JSON.stringify({
                     id,
@@ -5496,11 +5519,20 @@ app.post('/api/whatsapp/send-external', requireLocalhost, async (req, res) => {
         const jid = `${formattedPhone}@s.whatsapp.net`;
         await waSocket.sendMessage(jid, { text: String(message) });
 
-        // Tetkik/Sertifika mesajını da logla (ancak Fatura Inbox'a karışmaması için system = 'tetkik' / 'sertifika_otp' olarak işaretle)
-        const isOtp = system === 'tetkik_admin_otp' || system === 'sertifika_otp';
+        // Tetkik/Sertifika/CRM mesajını da logla (ancak Fatura Inbox'a karışmaması için system alanını koru)
+        const isOtp = system === 'tetkik_admin_otp' || system === 'sertifika_otp' || system === 'crm_password_reset';
+        const logFirmName = system === 'sertifika_otp'
+            ? 'Sertifika OTP'
+            : (system === 'tetkik_admin_otp'
+                ? 'Sistem OTP'
+                : (system === 'crm_notify'
+                    ? 'CRM Bildirimi'
+                    : (system === 'crm_password_reset'
+                        ? 'CRM Şifre Sıfırlama'
+                        : 'Tetkik Takip Bildirimi')));
         await logOutgoingWhatsAppMessage({
             firmId: null,
-            firmName: system === 'sertifika_otp' ? 'Sertifika OTP' : (system === 'tetkik_admin_otp' ? 'Sistem OTP' : 'Tetkik Takip Bildirimi'),
+            firmName: logFirmName,
             phone: formattedPhone,
             messageType: isOtp ? 'OTP' : 'TEXT',
             content: String(message),
@@ -7101,151 +7133,409 @@ app.get('/mutabakat/:token/pdf', async (req, res) => {
     }
 });
 
+// Ortak Mutabakat Yanıt İşleyici (Public link ve CRM Portal köprüsü için)
+async function processReconciliationResponse(payload, clientIp, reqForNotify = null) {
+    if (!db) {
+        return { ok: false, status: 500, error: 'Veritabanı hazır değil.' };
+    }
+    const { token, status, responseBalance, responseNote, responderName, responderTitle, disputeFile, disputeFileName } = payload || {};
+
+    if (!token || !RECONCILIATION_TOKEN_REGEX.test(token)) {
+        return { ok: false, status: 400, error: 'Geçersiz mutabakat anahtarı formatı.' };
+    }
+
+    if (status !== 'MUTABIK' && status !== 'FARK_VAR') {
+        return { ok: false, status: 400, error: 'Geçersiz mutabakat yanıt durumu.' };
+    }
+
+    const cleanName = responderName ? String(responderName).replace(/[\r\n\t]/g, ' ').trim() : '';
+    const cleanTitle = responderTitle ? String(responderTitle).replace(/[\r\n\t]/g, ' ').trim() : '';
+    if (!cleanName || cleanName.length < 2 || cleanName.length > 100) {
+        return { ok: false, status: 400, error: 'Lütfen geçerli bir ad ve soyad giriniz (2 - 100 karakter).' };
+    }
+    if (!cleanTitle || cleanTitle.length < 2 || cleanTitle.length > 100) {
+        return { ok: false, status: 400, error: 'Lütfen şirketteki görevinizi / unvanınızı giriniz (2 - 100 karakter).' };
+    }
+
+    let cleanNote = null;
+    let cleanBalance = null;
+    if (status === 'MUTABIK') {
+        cleanNote = responseNote ? String(responseNote).replace(/[\r\t]/g, '').trim() : null;
+        if (cleanNote && cleanNote.length > 1000) cleanNote = cleanNote.substring(0, 1000);
+    } else if (status === 'FARK_VAR') {
+        cleanNote = responseNote ? String(responseNote).replace(/[\r\t]/g, '').trim() : '';
+        if (!cleanNote || cleanNote.length < 2 || cleanNote.length > 1000) {
+            return { ok: false, status: 400, error: 'Lütfen farkın nedenini belirten bir açıklama giriniz (2 - 1000 karakter).' };
+        }
+        if (responseBalance !== undefined && responseBalance !== null && responseBalance !== '') {
+            const num = Number(responseBalance);
+            if (Number.isFinite(num) && Math.abs(num) <= 1e9) {
+                cleanBalance = num;
+            }
+        }
+        if (!disputeFile || !disputeFileName) {
+            return { ok: false, status: 400, error: 'Fark / itiraz bildirimlerinde firmanıza ait cari hesap ekstresi / muavin dökümü yüklenmesi zorunludur.' };
+        }
+    }
+
+    const rec = await db.get("SELECT * FROM reconciliations WHERE token = ?", [token]);
+    if (!rec) {
+        return { ok: false, status: 404, error: 'Geçersiz veya süresi dolmuş mutabakat bağlantısı.' };
+    }
+
+    const firm = await getFirmById(rec.firm_id);
+
+    if (rec.status === 'APPROVED') {
+        return { ok: false, status: 400, error: 'Bu mutabakat daha önce resmi olarak onaylanmıştır ve üzerinde değişiklik yapılamaz.' };
+    }
+
+    let savedDisputeFilePath = null;
+    let savedDisputeFileName = null;
+
+    if (status === 'FARK_VAR') {
+        try {
+            let base64Data = String(disputeFile);
+            if (base64Data.includes(',')) {
+                base64Data = base64Data.split(',')[1];
+            }
+            const fileBuf = Buffer.from(base64Data, 'base64');
+            if (fileBuf.length > 15 * 1024 * 1024) {
+                return { ok: false, status: 400, error: 'Yüklenen ekstre belgesi 15MB boyut sınırını aşamaz.' };
+            }
+            const ext = path.extname(disputeFileName).toLowerCase();
+            const allowedExts = ['.pdf', '.xlsx', '.xls', '.csv', '.png', '.jpg', '.jpeg', '.doc', '.docx'];
+            if (!allowedExts.includes(ext)) {
+                return { ok: false, status: 400, error: 'Geçersiz dosya formatı. Lütfen PDF, Excel (.xlsx, .xls, .csv) veya görsel formatında bir belge yükleyiniz.' };
+            }
+            const isValidMagicBytes = (buf, extension) => {
+                if (!buf || buf.length < 4) return false;
+                if (extension === '.pdf') return buf.slice(0, 5).toString('ascii') === '%PDF-';
+                if (extension === '.png') return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47;
+                if (extension === '.jpg' || extension === '.jpeg') return buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF;
+                if (extension === '.xlsx' || extension === '.docx') return buf[0] === 0x50 && buf[1] === 0x4B && (buf[2] === 0x03 || buf[2] === 0x05);
+                if (extension === '.xls' || extension === '.doc') return buf[0] === 0xD0 && buf[1] === 0xCF && buf[2] === 0x11 && buf[3] === 0xE0;
+                if (extension === '.csv') return !buf.slice(0, Math.min(buf.length, 4096)).includes(0x00);
+                return false;
+            };
+            if (!isValidMagicBytes(fileBuf, ext)) {
+                return { ok: false, status: 400, error: 'Dosya içeriği seçilen uzantı ile uyuşmuyor. Lütfen geçerli bir belge yükleyiniz.' };
+            }
+            const safeOriginalName = path.basename(disputeFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
+            savedDisputeFileName = safeOriginalName;
+            const diskFileName = `${token}_${Date.now()}_${safeOriginalName}`;
+            savedDisputeFilePath = path.join(reconciliationFilesDir, diskFileName);
+            fs.writeFileSync(savedDisputeFilePath, fileBuf);
+            console.log('[Mutabakat Ekstre] Müşteri ekstresi başarıyla kaydedildi:', savedDisputeFilePath);
+        } catch (fileErr) {
+            console.error('[Mutabakat Ekstre Kayıt Hatası]:', fileErr.message);
+            return { ok: false, status: 400, error: 'Yüklenen ekstre belgesi işlenemedi. Lütfen tekrar deneyiniz.' };
+        }
+        if (!savedDisputeFilePath) {
+            return { ok: false, status: 400, error: 'Ekstre belgesi kaydedilemedi.' };
+        }
+    }
+
+    const now = new Date().toISOString();
+    const dbStatus = status === 'MUTABIK' ? 'APPROVED' : 'DISPUTED';
+
+    await db.run(
+        `UPDATE reconciliations 
+         SET status = ?, response_status = ?, response_balance = ?, response_note = ?, 
+             responder_name = ?, responder_title = ?, response_at = ?, client_ip = ?, updated_at = ?,
+             dispute_file_path = COALESCE(?, dispute_file_path),
+             dispute_file_name = COALESCE(?, dispute_file_name)
+         WHERE token = ?`,
+        [dbStatus, status, cleanBalance, cleanNote, cleanName, cleanTitle, now, clientIp || 'Bilinmiyor', now, savedDisputeFilePath, savedDisputeFileName, token]
+    );
+
+    io.emit('mutabakat_response_received', {
+        token,
+        status: dbStatus,
+        firmId: rec.firm_id,
+        responderName: cleanName,
+        responderTitle: cleanTitle
+    });
+
+    notifyManagerOnReconciliationResponse({
+        rec,
+        firm,
+        dbStatus,
+        status,
+        cleanBalance,
+        cleanNote,
+        cleanName,
+        cleanTitle,
+        clientIp: clientIp || 'Bilinmiyor',
+        req: reqForNotify,
+        disputeFileName: savedDisputeFileName,
+        disputeFilePath: savedDisputeFilePath
+    }).catch(err => console.error('[Yönetici Bildirimi Hatası]:', err));
+
+    return { ok: true, status: 200, message: 'Yanıtınız başarıyla kaydedildi. Teşekkür ederiz.', dbStatus };
+}
+
 // Müşteri Onay Yanıt API (Public / Token Korumalı / Katı Doğrulama)
 app.post('/api/mutabakat/public-respond', async (req, res) => {
     try {
-        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
-        const { token, status, responseBalance, responseNote, responderName, responderTitle, disputeFile, disputeFileName } = req.body;
-        
-        if (!token || !RECONCILIATION_TOKEN_REGEX.test(token)) {
-            return res.status(400).json({ error: 'Geçersiz mutabakat anahtarı formatı.' });
-        }
-
-        if (status !== 'MUTABIK' && status !== 'FARK_VAR') {
-            return res.status(400).json({ error: 'Geçersiz mutabakat yanıt durumu.' });
-        }
-
-        // Yetkili Adı & Görevi Zorunlu Kontrolleri ve Temizleme
-        const cleanName = responderName ? String(responderName).replace(/[\r\n\t]/g, ' ').trim() : '';
-        const cleanTitle = responderTitle ? String(responderTitle).replace(/[\r\n\t]/g, ' ').trim() : '';
-        if (!cleanName || cleanName.length < 2 || cleanName.length > 100) {
-            return res.status(400).json({ error: 'Lütfen geçerli bir ad ve soyad giriniz (2 - 100 karakter).' });
-        }
-        if (!cleanTitle || cleanTitle.length < 2 || cleanTitle.length > 100) {
-            return res.status(400).json({ error: 'Lütfen şirketteki görevinizi / unvanınızı giriniz (2 - 100 karakter).' });
-        }
-
-        let cleanNote = null;
-        let cleanBalance = null;
-        if (status === 'MUTABIK') {
-            cleanNote = responseNote ? String(responseNote).replace(/[\r\t]/g, '').trim() : null;
-            if (cleanNote && cleanNote.length > 1000) cleanNote = cleanNote.substring(0, 1000);
-        } else if (status === 'FARK_VAR') {
-            cleanNote = responseNote ? String(responseNote).replace(/[\r\t]/g, '').trim() : '';
-            if (!cleanNote || cleanNote.length < 2 || cleanNote.length > 1000) {
-                return res.status(400).json({ error: 'Lütfen farkın nedenini belirten bir açıklama giriniz (2 - 1000 karakter).' });
-            }
-            if (responseBalance !== undefined && responseBalance !== null && responseBalance !== '') {
-                const num = Number(responseBalance);
-                if (Number.isFinite(num) && Math.abs(num) <= 1e9) {
-                    cleanBalance = num;
-                }
-            }
-            if (!disputeFile || !disputeFileName) {
-                return res.status(400).json({ error: 'Fark / itiraz bildirimlerinde firmanıza ait cari hesap ekstresi / muavin dökümü yüklenmesi zorunludur.' });
-            }
-        }
-
-        const rec = await db.get("SELECT * FROM reconciliations WHERE token = ?", [token]);
-        if (!rec) return res.status(404).json({ error: 'Geçersiz veya süresi dolmuş mutabakat bağlantısı.' });
-
-        const firm = await getFirmById(rec.firm_id);
-
-        // Onaylanmış mutabakatı değiştirilmeye karşı koruma
-        if (rec.status === 'APPROVED') {
-            return res.status(400).json({ error: 'Bu mutabakat daha önce resmi olarak onaylanmıştır ve üzerinde değişiklik yapılamaz.' });
-        }
-
-        let savedDisputeFilePath = null;
-        let savedDisputeFileName = null;
-
-        if (status === 'FARK_VAR') {
-            try {
-                let base64Data = String(disputeFile);
-                if (base64Data.includes(',')) {
-                    base64Data = base64Data.split(',')[1];
-                }
-                const fileBuf = Buffer.from(base64Data, 'base64');
-                if (fileBuf.length > 15 * 1024 * 1024) {
-                    return res.status(400).json({ error: 'Yüklenen ekstre belgesi 15MB boyut sınırını aşamaz.' });
-                }
-                const ext = path.extname(disputeFileName).toLowerCase();
-                const allowedExts = ['.pdf', '.xlsx', '.xls', '.csv', '.png', '.jpg', '.jpeg', '.doc', '.docx'];
-                if (!allowedExts.includes(ext)) {
-                    return res.status(400).json({ error: 'Geçersiz dosya formatı. Lütfen PDF, Excel (.xlsx, .xls, .csv) veya görsel formatında bir belge yükleyiniz.' });
-                }
-                // İçerik (magic-bytes) doğrulaması: uzantı ile dosya başlığı eşleşmeli
-                const isValidMagicBytes = (buf, extension) => {
-                    if (!buf || buf.length < 4) return false;
-                    if (extension === '.pdf') return buf.slice(0, 5).toString('ascii') === '%PDF-';
-                    if (extension === '.png') return buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47;
-                    if (extension === '.jpg' || extension === '.jpeg') return buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF;
-                    if (extension === '.xlsx' || extension === '.docx') return buf[0] === 0x50 && buf[1] === 0x4B && (buf[2] === 0x03 || buf[2] === 0x05);
-                    if (extension === '.xls' || extension === '.doc') return buf[0] === 0xD0 && buf[1] === 0xCF && buf[2] === 0x11 && buf[3] === 0xE0;
-                    if (extension === '.csv') return !buf.slice(0, Math.min(buf.length, 4096)).includes(0x00);
-                    return false;
-                };
-                if (!isValidMagicBytes(fileBuf, ext)) {
-                    return res.status(400).json({ error: 'Dosya içeriği seçilen uzantı ile uyuşmuyor. Lütfen geçerli bir belge yükleyiniz.' });
-                }
-                const safeOriginalName = path.basename(disputeFileName).replace(/[^a-zA-Z0-9._-]/g, '_');
-                savedDisputeFileName = safeOriginalName;
-                const diskFileName = `${token}_${Date.now()}_${safeOriginalName}`;
-                savedDisputeFilePath = path.join(reconciliationFilesDir, diskFileName);
-                fs.writeFileSync(savedDisputeFilePath, fileBuf);
-                console.log('[Mutabakat Ekstre] Müşteri ekstresi başarıyla kaydedildi:', savedDisputeFilePath);
-            } catch (fileErr) {
-                console.error('[Mutabakat Ekstre Kayıt Hatası]:', fileErr.message);
-                return res.status(400).json({ error: 'Yüklenen ekstre belgesi işlenemedi. Lütfen tekrar deneyiniz.' });
-            }
-            if (!savedDisputeFilePath) {
-                return res.status(400).json({ error: 'Ekstre belgesi kaydedilemedi.' });
-            }
-        }
-
         const clientIp = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'Bilinmiyor';
-        const now = new Date().toISOString();
-
-        const dbStatus = status === 'MUTABIK' ? 'APPROVED' : 'DISPUTED';
-
-        await db.run(
-            `UPDATE reconciliations 
-             SET status = ?, response_status = ?, response_balance = ?, response_note = ?, 
-                 responder_name = ?, responder_title = ?, response_at = ?, client_ip = ?, updated_at = ?,
-                 dispute_file_path = COALESCE(?, dispute_file_path),
-                 dispute_file_name = COALESCE(?, dispute_file_name)
-             WHERE token = ?`,
-            [dbStatus, status, cleanBalance, cleanNote, cleanName, cleanTitle, now, clientIp, now, savedDisputeFilePath, savedDisputeFileName, token]
-        );
-
-        io.emit('mutabakat_response_received', {
-            token,
-            status: dbStatus,
-            firmId: rec.firm_id,
-            responderName: cleanName,
-            responderTitle: cleanTitle
-        });
-
-        // Yöneticiye anlık WhatsApp bildirimi ilet
-        notifyManagerOnReconciliationResponse({
-            rec,
-            firm,
-            dbStatus,
-            status,
-            cleanBalance,
-            cleanNote,
-            cleanName,
-            cleanTitle,
-            clientIp,
-            req,
-            disputeFileName: savedDisputeFileName,
-            disputeFilePath: savedDisputeFilePath
-        }).catch(err => console.error('[Yönetici Bildirimi Hatası]:', err));
-
-        res.json({ success: true, message: 'Yanıtınız başarıyla kaydedildi. Teşekkür ederiz.' });
+        const result = await processReconciliationResponse(req.body, clientIp, req);
+        if (!result.ok) {
+            return res.status(result.status).json({ error: result.error });
+        }
+        res.json({ success: true, message: result.message });
     } catch (e) {
         console.error('Müşteri mutabakat yanıt hatası:', e);
         res.status(500).json({ error: 'Yanıtınız kaydedilemedi: ' + e.message });
+    }
+});
+
+// =========================================================================
+// CRM & MÜŞTERİ PORTALI DAHİLİ KÖPRÜ UÇLARI (Localhost + X-Internal-Api-Key)
+// =========================================================================
+app.get('/api/internal/firms', requireLocalhost, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ success: false, error: 'Veritabanı hazır değil.' });
+        const [firmRows, txRows, mappingRows] = await Promise.all([
+            db.all('SELECT id, data FROM firms'),
+            db.all('SELECT data FROM transactions'),
+            db.all('SELECT tetkik_name, target_firm_id FROM tetkik_firm_mappings')
+        ]);
+
+        const balanceMap = new Map();
+        for (const r of txRows) {
+            try {
+                const t = JSON.parse(r.data);
+                if (!t || !t.firmId) continue;
+                if (t.status && t.status !== 'APPROVED') continue;
+                const fid = String(t.firmId);
+                const prev = balanceMap.get(fid) || { totalDebt: 0, totalCredit: 0, balance: 0, txCount: 0 };
+                const debt = Number(t.debt) || 0;
+                const credit = Number(t.credit) || 0;
+                prev.totalDebt += debt;
+                prev.totalCredit += credit;
+                prev.balance = prev.totalDebt - prev.totalCredit;
+                prev.txCount += 1;
+                balanceMap.set(fid, prev);
+            } catch (_) {}
+        }
+
+        const tetkikMapByFirm = new Map();
+        for (const m of mappingRows) {
+            if (!m || !m.target_firm_id) continue;
+            const fid = String(m.target_firm_id);
+            if (!tetkikMapByFirm.has(fid)) tetkikMapByFirm.set(fid, []);
+            tetkikMapByFirm.get(fid).push(m.tetkik_name);
+        }
+
+        const firms = [];
+        for (const row of firmRows) {
+            try {
+                const f = JSON.parse(row.data);
+                if (!f) continue;
+                const id = String(f.id || row.id);
+                const bal = balanceMap.get(id) || { totalDebt: 0, totalCredit: 0, balance: 0, txCount: 0 };
+                firms.push({
+                    id,
+                    name: f.name || '',
+                    shortName: f.shortName || '',
+                    taxNumber: f.taxNumber || '',
+                    sgkNumber: f.sgkNumber || '',
+                    address: f.address || '',
+                    phone: f.phone || '',
+                    email: f.email || '',
+                    contactPerson: f.contactPerson || '',
+                    dangerClass: f.dangerClass || '',
+                    assignedSpecialist: f.assignedSpecialist || '',
+                    assignedDoctor: f.assignedDoctor || '',
+                    isPassive: Boolean(f.isPassive),
+                    tetkikNames: tetkikMapByFirm.get(id) || [],
+                    totalDebt: Number(bal.totalDebt.toFixed(2)),
+                    totalCredit: Number(bal.totalCredit.toFixed(2)),
+                    balance: Number(bal.balance.toFixed(2)),
+                    txCount: bal.txCount
+                });
+            } catch (_) {}
+        }
+
+        firms.sort((a, b) => a.name.localeCompare(b.name, 'tr'));
+        res.json({ success: true, firms, mappings: mappingRows });
+    } catch (e) {
+        console.error('[Internal Firms] Hata:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/internal/firms/:firmId/ledger', requireLocalhost, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ success: false, error: 'Veritabanı hazır değil.' });
+        const firmId = String(req.params.firmId || '').trim();
+        const firm = await getFirmById(firmId);
+        if (!firm) return res.status(404).json({ success: false, error: 'Firma bulunamadı.' });
+
+        const rawTransactions = await getTransactionsForFirm(firmId);
+        rawTransactions.sort((a, b) => {
+            const da = a.date ? new Date(a.date).getTime() : 0;
+            const dbTime = b.date ? new Date(b.date).getTime() : 0;
+            if (da !== dbTime) return da - dbTime;
+            return String(a.id || '').localeCompare(String(b.id || ''));
+        });
+
+        let runningBalance = 0;
+        let totalDebt = 0;
+        let totalCredit = 0;
+        const ledger = rawTransactions.map((t) => {
+            const debt = Number(t.debt) || 0;
+            const credit = Number(t.credit) || 0;
+            totalDebt += debt;
+            totalCredit += credit;
+            runningBalance += (debt - credit);
+            return {
+                id: t.id,
+                date: t.date,
+                type: t.type,
+                invoiceType: t.invoiceType || null,
+                category: t.category || null,
+                description: t.description || '',
+                debt: Number(debt.toFixed(2)),
+                credit: Number(credit.toFixed(2)),
+                runningBalance: Number(runningBalance.toFixed(2)),
+                dueDate: t.dueDate || null,
+                month: t.month || null,
+                year: t.year || null,
+                status: t.status || 'APPROVED'
+            };
+        });
+
+        res.json({
+            success: true,
+            firm: {
+                id: firm.id,
+                name: firm.name,
+                taxNumber: firm.taxNumber || '',
+                sgkNumber: firm.sgkNumber || '',
+                phone: firm.phone || '',
+                email: firm.email || '',
+                contactPerson: firm.contactPerson || ''
+            },
+            summary: {
+                totalDebt: Number(totalDebt.toFixed(2)),
+                totalCredit: Number(totalCredit.toFixed(2)),
+                balance: Number(runningBalance.toFixed(2)),
+                count: ledger.length
+            },
+            transactions: ledger.reverse()
+        });
+    } catch (e) {
+        console.error('[Internal Ledger] Hata:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/internal/firms/:firmId/reconciliations', requireLocalhost, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ success: false, error: 'Veritabanı hazır değil.' });
+        const firmId = String(req.params.firmId || '').trim();
+        const rows = await db.all(
+            `SELECT id, firm_id, period, balance, total_billed, total_paid, status, token,
+                    sent_at, response_at, response_status, response_balance, response_note,
+                    responder_name, responder_title, dispute_file_name, created_at, updated_at
+             FROM reconciliations
+             WHERE firm_id = ?
+             ORDER BY period DESC, created_at DESC`,
+            [firmId]
+        );
+        res.json({ success: true, reconciliations: rows || [] });
+    } catch (e) {
+        console.error('[Internal Reconciliations] Hata:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/internal/reconciliations/respond', requireLocalhost, async (req, res) => {
+    try {
+        const payload = req.body || {};
+        if (!payload.firmId || !payload.token) {
+            return res.status(400).json({ success: false, error: 'Firma kimliği ve mutabakat anahtarı gereklidir.' });
+        }
+        const rec = await db.get('SELECT firm_id FROM reconciliations WHERE token = ?', [payload.token]);
+        if (!rec) {
+            return res.status(404).json({ success: false, error: 'Mutabakat kaydı bulunamadı.' });
+        }
+        if (String(rec.firm_id) !== String(payload.firmId)) {
+            return res.status(403).json({ success: false, error: 'Bu mutabakat firmanıza ait değildir.' });
+        }
+        const result = await processReconciliationResponse(payload, payload.clientIp || 'CRM-Portal', req);
+        if (!result.ok) {
+            return res.status(result.status).json({ success: false, error: result.error });
+        }
+        res.json({ success: true, message: result.message, status: result.dbStatus });
+    } catch (e) {
+        console.error('[Internal Reconciliation Respond] Hata:', e);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/api/internal/reconciliations/:token/pdf', requireLocalhost, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ success: false, error: 'Veritabanı hazır değil.' });
+        const { token } = req.params;
+        const firmId = req.query.firmId ? String(req.query.firmId) : '';
+        if (!token || !RECONCILIATION_TOKEN_REGEX.test(token)) {
+            return res.status(400).json({ success: false, error: 'Geçersiz mutabakat anahtarı formatı.' });
+        }
+        const rec = await db.get('SELECT * FROM reconciliations WHERE token = ?', [token]);
+        if (!rec) return res.status(404).json({ success: false, error: 'Mutabakat kaydı bulunamadı.' });
+        if (firmId && String(rec.firm_id) !== firmId) {
+            return res.status(403).json({ success: false, error: 'Bu mutabakat firmanıza ait değildir.' });
+        }
+        const firm = await getFirmById(rec.firm_id);
+        if (!firm) return res.status(404).json({ success: false, error: 'Firma bilgisi bulunamadı.' });
+
+        const transactions = await getTransactionsForFirm(rec.firm_id, rec.period);
+        const pdfBuffer = generateReconciliationPDF(firm, rec.period, rec.balance, rec.total_billed, rec.total_paid, transactions);
+        const safeName = replaceTR(firm.name || 'Firma').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const filename = `${safeName}_Cari_Mutabakat_${rec.period}.pdf`;
+
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.send(pdfBuffer);
+    } catch (e) {
+        console.error('[Internal Reconciliation PDF] Hata:', e);
+        res.status(500).json({ success: false, error: 'PDF belgesi oluşturulamadı.' });
+    }
+});
+
+app.post('/api/internal/send-email', requireLocalhost, async (req, res) => {
+    try {
+        const { to, subject, text, html } = req.body || {};
+        const cleanTo = String(to || '').replace(/[\r\n\t]/g, '').trim();
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!cleanTo || !emailRegex.test(cleanTo)) {
+            return res.status(400).json({ success: false, error: 'Geçerli bir alıcı e-posta adresi gereklidir.' });
+        }
+        if (!subject || (!text && !html)) {
+            return res.status(400).json({ success: false, error: 'Konu ve içerik gereklidir.' });
+        }
+        const smtp = await getSmtpSettings();
+        if (!smtp || !smtp.host || !smtp.user) {
+            return res.status(503).json({ success: false, error: 'SMTP ayarları yapılandırılmamış.' });
+        }
+        const transporter = createMailTransporter(smtp);
+        if (!transporter) {
+            return res.status(503).json({ success: false, error: 'SMTP taşıyıcı oluşturulamadı.' });
+        }
+        const fromAddr = smtp.from_address ? String(smtp.from_address).trim() : String(smtp.user).trim();
+        await transporter.sendMail({
+            from: fromAddr,
+            to: cleanTo,
+            subject: String(subject),
+            text: text ? String(text) : undefined,
+            html: html ? String(html) : undefined
+        });
+        res.json({ success: true });
+    } catch (e) {
+        console.error('[Internal Send Email] Hata:', e.message);
+        res.status(500).json({ success: false, error: e.message || 'E-posta gönderilemedi.' });
     }
 });
 
