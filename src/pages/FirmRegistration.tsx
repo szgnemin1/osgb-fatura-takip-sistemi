@@ -13,6 +13,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { GroupManagerModal } from '../components/GroupManagerModal';
 import { ActionOtpModal } from '../components/ActionOtpModal';
 import { trIncludes } from '../utils/turkishSearch';
+import { cleanSgk, detectIsgKatipColumns, aggregateIsgKatipRows, mapDangerClass } from '../utils/isgKatipParser';
 
 const tryCurrencyFormatter = new Intl.NumberFormat('tr-TR', { style: 'currency', currency: 'TRY' });
 
@@ -214,85 +215,50 @@ const FirmRegistration = () => {
               const ws = wb.Sheets[wsname];
               const rawData = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1 });
 
-              let headerRowIdx = -1;
-              for (let i = 0; i < rawData.length; i++) {
-                  if (rawData[i] && rawData[i].length > 0 && String(rawData[i][0]).length > 2) {
-                      headerRowIdx = i;
-                      break;
-                  }
-              }
+              const cols = detectIsgKatipColumns(rawData);
 
-              if (headerRowIdx === -1) {
-                  alert("Geçerli bir Excel formatı bulunamadı.");
+              if (cols.headerRowIdx === -1 || cols.nameColIdx === -1) {
+                  alert("Firma adı / unvan sütunu veya geçerli Excel formatı bulunamadı!");
                   return;
               }
 
-              const headers = rawData[headerRowIdx].map((h: any) => String(h || "").toLowerCase());
-              
-              let nameIdx = -1;
-              let taxIdx = -1;
-              let dangerIdx = -1;
-              let addressIdx = -1;
-              let countIdx = -1;
-              let sgkIdx = -1;
-              
-              headers.forEach((h: string, idx: number) => {
-                  if (h.includes("unvan") || h.includes("firma")) nameIdx = idx;
-                  else if (h.includes("vergi") || h.includes("v.n")) taxIdx = idx;
-                  else if (h.includes("tehlike")) dangerIdx = idx;
-                  else if (h.includes("adres")) addressIdx = idx;
-                  else if (h.includes("sgk") || h.includes("detsis") || h.includes("sicil")) sgkIdx = idx;
-                  else if (h.match(/(çalışan|personel|sayı|calisan)/) && !h.match(/(görevlendirilen|tc|t\.c|kimlik|no|kod|tel|vergi|il|ilçe|ad soyad|onaylayan|tanımlayan)/)) countIdx = idx;
-              });
-
-              if (nameIdx === -1) {
-                  alert("Firma adı / unvan sütunu bulunamadı!");
-                  return;
-              }
+              // İSG-KATİP satırlarını SGK bazlı tekilleştir (İGU / Hekim / DSP mükerrerlerini birleştir, aktif olmayan sözleşmeleri atla)
+              const { items: aggregatedItems } = aggregateIsgKatipRows(rawData, cols);
               
               const currentFirms = db.getFirms();
               const proposedMappings: any[] = [];
 
-              for (let i = headerRowIdx + 1; i < rawData.length; i++) {
-                  const row = rawData[i];
-                  if (!row || !row[nameIdx]) continue;
+              const hasSgk = (dbSgk: string | undefined, search: string) => {
+                  if (!dbSgk) return false;
+                  const target = cleanSgk(search);
+                  if (!target) return false;
+                  return dbSgk.split(',').map(s => cleanSgk(s)).filter(Boolean).includes(target);
+              };
 
-                  const rawName = String(row[nameIdx]).trim();
+              const normalize = (text: string) => {
+                  if(!text) return '';
+                  let cleaned = String(text)
+                      .replace(/İ/g, 'I').replace(/i/g, 'I').replace(/ı/g, 'I').replace(/I/g, 'I')
+                      .replace(/Ğ/g, 'G').replace(/ğ/g, 'G').replace(/Ü/g, 'U').replace(/ü/g, 'U')
+                      .replace(/Ş/g, 'S').replace(/ş/g, 'S').replace(/Ö/g, 'O').replace(/ö/g, 'O')
+                      .replace(/Ç/g, 'C').replace(/ç/g, 'C')
+                      .toUpperCase()
+                      .replace(/[^A-Z0-9 ]/g, ' ') 
+                      .replace(/\s+/g, ' ')
+                      .trim();
+                      
+                  let withoutSuffix = cleaned.replace(/\b(LTD|STI|SAN|TIC|AS|A S|VE|LIMITED|SIRKETI|TICARET|ANONIM|SANAYI)\b/g, '').replace(/\s+/g, ' ').trim();
+                  // Eğer şirket ismi sadece "TİCARET" kelimesinden falan oluşuyorsa boş dönmesin
+                  return withoutSuffix.length > 2 ? withoutSuffix : cleaned;
+              };
+
+              for (const item of aggregatedItems) {
+                  const rawName = item.name;
                   if (rawName.length < 3) continue;
 
-                  const xlTax = taxIdx !== -1 && row[taxIdx] ? String(row[taxIdx]).trim() : '';
-                  const xlSgk = sgkIdx !== -1 && row[sgkIdx] ? String(row[sgkIdx]).trim() : '';
+                  const xlTax = item.tax;
+                  const xlSgk = item.cleanSgk || item.sgk;
                   let matchedFirm = null;
-
-                  const hasSgk = (dbSgk: string | undefined, search: string) => {
-                      if (!dbSgk) return false;
-                      return dbSgk.split(',').map(s => s.trim()).includes(search.trim());
-                  };
-
-                  if (xlSgk) {
-                      matchedFirm = currentFirms.find(f => hasSgk(f.sgkNumber, xlSgk));
-                  }
-
-                  if (!matchedFirm && xlTax) {
-                      matchedFirm = currentFirms.find(f => f.taxNumber === xlTax);
-                  }
-
-                  const normalize = (text: string) => {
-                      if(!text) return '';
-                      let cleaned = String(text)
-                          .replace(/İ/g, 'I').replace(/i/g, 'I').replace(/ı/g, 'I').replace(/I/g, 'I')
-                          .replace(/Ğ/g, 'G').replace(/ğ/g, 'G').replace(/Ü/g, 'U').replace(/ü/g, 'U')
-                          .replace(/Ş/g, 'S').replace(/ş/g, 'S').replace(/Ö/g, 'O').replace(/ö/g, 'O')
-                          .replace(/Ç/g, 'C').replace(/ç/g, 'C')
-                          .toUpperCase()
-                          .replace(/[^A-Z0-9 ]/g, ' ') 
-                          .replace(/\s+/g, ' ')
-                          .trim();
-                          
-                      let withoutSuffix = cleaned.replace(/\b(LTD|STI|SAN|TIC|AS|A S|VE|LIMITED|SIRKETI|TICARET|ANONIM|SANAYI)\b/g, '').replace(/\s+/g, ' ').trim();
-                      // Eğer şirket ismi sadece "TİCARET" kelimesinden falan oluşuyorsa boş dönmesin
-                      return withoutSuffix.length > 2 ? withoutSuffix : cleaned;
-                  };
 
                   if (xlSgk) {
                       matchedFirm = currentFirms.find(f => hasSgk(f.sgkNumber, xlSgk));
@@ -353,14 +319,9 @@ const FirmRegistration = () => {
                       }
                   }
 
-                  const xlDanger = dangerIdx !== -1 && row[dangerIdx] ? String(row[dangerIdx]).trim() : '';
-                  const xlAddress = addressIdx !== -1 && row[addressIdx] ? String(row[addressIdx]).trim() : '';
-                  const xlCount = countIdx !== -1 && row[countIdx] ? parseInt(String(row[countIdx]).replace(/[^0-9]/g, '')) : 0;
-                  
-                  let mappedDanger = '';
-                  if (xlDanger.toLowerCase().includes("çok") || xlDanger.toLowerCase().includes("cok")) mappedDanger = "Çok Tehlikeli";
-                  else if (xlDanger.toLowerCase().includes("az")) mappedDanger = "Az Tehlikeli";
-                  else if (xlDanger.toLowerCase().includes("tehlike")) mappedDanger = "Tehlikeli";
+                  const xlAddress = item.address;
+                  const xlCount = item.count;
+                  const mappedDanger = mapDangerClass(item.danger);
 
                   proposedMappings.push({
                       id: uuidv4(),
@@ -440,9 +401,10 @@ const FirmRegistration = () => {
                           firmToUpdate.sgkNumber = mapping.excelSgk;
                           changed = true;
                       } else {
-                          const existingSgks = firmToUpdate.sgkNumber.split(',').map((s: string) => s.trim());
-                          if (!existingSgks.includes(mapping.excelSgk.trim())) {
-                              firmToUpdate.sgkNumber += `, ${mapping.excelSgk.trim()}`;
+                          const existingSgks = firmToUpdate.sgkNumber.split(',').map((s: string) => cleanSgk(s)).filter(Boolean);
+                          const nextSgk = cleanSgk(mapping.excelSgk) || mapping.excelSgk.trim();
+                          if (nextSgk && !existingSgks.includes(cleanSgk(nextSgk))) {
+                              firmToUpdate.sgkNumber += `, ${nextSgk}`;
                               changed = true;
                           }
                       }

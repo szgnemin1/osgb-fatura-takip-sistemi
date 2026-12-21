@@ -9,6 +9,7 @@ import * as XLSX from 'xlsx';
 import { GroupManagerModal } from '../components/GroupManagerModal';
 import { SequentialFirmModal, UnmatchedQueueItem } from '../components/SequentialFirmModal';
 import { trIncludes } from '../utils/turkishSearch';
+import { cleanSgk, detectIsgKatipColumns, aggregateIsgKatipRows } from '../utils/isgKatipParser';
 import { CheckCircle } from 'lucide-react';
 
 const months = [
@@ -703,11 +704,6 @@ const Preparation = () => {
     XLSX.writeFile(workbook, `${fileName}_${new Date().toLocaleDateString('tr-TR')}.xlsx`);
   };
 
-  const cleanSgk = (s?: any): string => {
-    if (!s) return '';
-    return String(s).replace(/\D/g, '').trim();
-  };
-
   const matchFirmBySgk = (excelSgk: string, firmList: Firm[]): Firm | null => {
     const target = cleanSgk(excelSgk);
     if (!target || target.length < 5) return null;
@@ -751,45 +747,9 @@ const Preparation = () => {
             
             const rawData = XLSX.utils.sheet_to_json(ws, { header: 1 }) as any[][];
             
-            // KURAL 1: Dinamik Sütun Tespiti
-            let headerRowIdx = -1;
-            let nameColIdx = -1;
-            let countColIdx = -1;
-            let dangerColIdx = -1;
-            let sgkColIdx = -1;
-            let extraColIdx = -1;
-            let idColIdx = -1; // Kendi şablonumuz için geriye dönük uyumluluk
-
-            for (let i = 0; i < Math.min(10, rawData.length); i++) {
-                const row = rawData[i];
-                if (!row) continue;
-                for (let j = 0; j < row.length; j++) {
-                    const cell = String(row[j] || "").toLowerCase().trim();
-                    if (cell.includes("firma id")) {
-                        idColIdx = j;
-                    } 
-                    if (cell.match(/(unvan|ünvan|firma adı|şirket adı|müşteri)/) && !cell.match(/(veren|adres|tel|mail|e-posta|tarih|süre|sektör|kod|no)/)) {
-                        nameColIdx = j;
-                    } 
-                    if (cell.match(/(çalışan|personel|sayı)/) && !cell.match(/(görevlendirilen|tc|t\.c|kimlik|no|kod|tel|vergi|il|ilçe|ad soyad|onaylayan|tanımlayan)/)) {
-                        countColIdx = j;
-                    } 
-                    if (cell.match(/(tehlike|sınıf|hazard)/) && !cell.match(/(tarih|süre|saat|kod)/)) {
-                        dangerColIdx = j;
-                    }
-                    if (cell.match(/(sgk|detsis|sicil)/) && !cell.match(/(veren|tehlike|sınıf|tarih|süre)/)) {
-                        sgkColIdx = j;
-                    }
-                    if (cell.match(/(ekstra|ek tutar|ilave tutar)/) && !cell.match(/(açıklama|not|oran)/)) {
-                        extraColIdx = j;
-                    }
-                }
-                // Minimum isim ve sayı bulduysak veya bizim kendi şablonumuzsa (Farklı sütunlarda olmalılar)
-                if ((nameColIdx !== -1 && countColIdx !== -1 && nameColIdx !== countColIdx) || idColIdx !== -1) {
-                    headerRowIdx = i;
-                    break;
-                }
-            }
+            // KURAL 1: Dinamik Sütun Tespiti (Hizmet Veren / OSGB sütunları hariç, Sözleşme Statüsü dahil)
+            const cols = detectIsgKatipColumns(rawData);
+            const { headerRowIdx, idColIdx, countColIdx } = cols;
 
             if (headerRowIdx === -1) {
                 alert("Excel'de gerekli sütunlar (Firma Adı ve Çalışan Sayısı) bulunamadı.");
@@ -799,20 +759,18 @@ const Preparation = () => {
             const updates: Record<string, number> = {};
             const extraUpdates: Record<string, number> = {};
             const unmapped: any[] = [];
-            const passiveDetected: { firm: Firm; excelName: string; sgk: string; count: number; extra?: number }[] = [];
+            const passiveMap = new Map<string, { firm: Firm; excelName: string; sgks: string[]; count: number; extra: number }>();
             const allFirmsNow = db.getFirms();
             const newUploadedIds: string[] = [];
             let matchedCount = 0;
+            let skippedInactiveCount = 0;
 
-            // 1. Önce Excel verisini kendi içinde grupla (SGK Sicil No bazlı gruplama)
-            const aggregatedExcel: Record<string, { name: string, count: number, danger: string, maxCountForDanger: number, sgk: string, cleanSgk: string, extra?: number }> = {};
+            if (idColIdx !== -1) {
+                // Eski şablonumuz (geriye dönük uyumluluk)
+                for (let i = headerRowIdx + 1; i < rawData.length; i++) {
+                    const row = rawData[i];
+                    if (!row || row.length === 0) continue;
 
-            for (let i = headerRowIdx + 1; i < rawData.length; i++) {
-                const row = rawData[i];
-                if (!row || row.length === 0) continue;
-
-                // Eski şablonumuz
-                if (idColIdx !== -1) {
                     const id = row[idColIdx];
                     const countStr = String(row[countColIdx] || "").replace(/[^0-9]/g, '');
                     const count = Number(countStr);
@@ -820,11 +778,12 @@ const Preparation = () => {
                     if (id && !isNaN(count)) {
                         const targetFirm = allFirmsNow.find(x => x.id === id);
                         if (targetFirm && targetFirm.isPassive) {
-                            passiveDetected.push({
+                            passiveMap.set(targetFirm.id, {
                                 firm: targetFirm,
                                 excelName: targetFirm.name,
-                                sgk: targetFirm.sgkNumber || '',
-                                count
+                                sgks: targetFirm.sgkNumber ? [targetFirm.sgkNumber] : [],
+                                count,
+                                extra: 0
                             });
                             continue;
                         }
@@ -832,70 +791,49 @@ const Preparation = () => {
                         newUploadedIds.push(id);
                         matchedCount++;
                     }
-                    continue;
                 }
+            } else {
+                // 1. İSG-KATİP Excel'i kendi içinde SGK bazlı tekilleştir (İGU/Hekim/DSP satırlarını toplama, aktif olmayan sözleşmeleri atla)
+                const aggregated = aggregateIsgKatipRows(rawData, cols);
+                skippedInactiveCount = aggregated.skippedInactiveCount;
 
-                // İSG Katip Tarzı Excel
-                const rawName = String(row[nameColIdx] || "").trim();
-                const rawCountStr = String(row[countColIdx] ?? "").replace(/[^0-9]/g, '');
-                const rawCount = Number(rawCountStr);
-                const rawDanger = dangerColIdx !== -1 ? String(row[dangerColIdx] || "").trim() : "";
-                const rawSgk = sgkColIdx !== -1 ? String(row[sgkColIdx] || "").trim() : "";
-                const cSgk = cleanSgk(rawSgk);
-                const rawExtraStr = extraColIdx !== -1 ? String(row[extraColIdx] || "").replace(/[^0-9.,]/g, '').replace(',', '.') : '';
-                const rawExtra = rawExtraStr ? Number(rawExtraStr) : 0;
-
-                if (!rawName || isNaN(rawCount)) continue;
-
-                // SGK numarası varsa temiz haliyle, yoksa isimle grupla
-                const groupKey = cSgk ? `SGK_${cSgk}` : `NAME_${rawName.toUpperCase().replace(/\s+/g, ' ').trim()}`;
-
-                if (!aggregatedExcel[groupKey]) {
-                    aggregatedExcel[groupKey] = { name: rawName, count: rawCount, danger: rawDanger, maxCountForDanger: rawCount, sgk: rawSgk, cleanSgk: cSgk, extra: rawExtra };
-                } else {
-                    const existing = aggregatedExcel[groupKey];
-                    // Excel'den gelen çalışan sayısı kabul edilir ve eski sayının yerine yazılır (üstüne ekleme yapılmaz)
-                    existing.count = rawCount;
-                    if (rawExtra > 0) {
-                        existing.extra = rawExtra;
-                    }
-                    if (rawCount > existing.maxCountForDanger) {
-                        existing.maxCountForDanger = rawCount;
-                        if (existing.danger !== rawDanger) {
-                            existing.danger = rawDanger;
-                            existing.name = rawName;
-                        }
-                    }
-                }
-            }
-
-            // 2. Şimdi veritabanı ile eşleştir: KESİNLİKLE SGK Sicil No ile eşleştirme yapılır!
-            if (idColIdx === -1) {
+                // 2. Veritabanı ile SGK Sicil No bazlı eşleştir
                 const ignoredSgks = new Set((db.getIgnoredSgkNumbers ? db.getIgnoredSgkNumbers() : []).map(cleanSgk));
                 let unmappedIdx = 0;
 
-                Object.values(aggregatedExcel).forEach((aggrItem) => {
+                aggregated.items.forEach((aggrItem) => {
                     // Eğer bu SGK kara listedeyse (bir daha sorma denildiyse), tamamen atla
                     if (aggrItem.cleanSgk && ignoredSgks.has(aggrItem.cleanSgk)) {
                         return;
                     }
 
-                    const matchedFirm = matchFirmBySgk(aggrItem.sgk, allFirmsNow);
+                    const matchedFirm = matchFirmBySgk(aggrItem.cleanSgk || aggrItem.sgk, allFirmsNow);
                     if (matchedFirm) {
                         if (matchedFirm.isPassive) {
-                            // Pasif firma Excel'de geldi! Listeye ekleme, kullanıcıya uyarı listesine al.
-                            passiveDetected.push({
-                                firm: matchedFirm,
-                                excelName: aggrItem.name,
-                                sgk: aggrItem.sgk,
-                                count: aggrItem.count,
-                                extra: aggrItem.extra
-                            });
+                            const prevPassive = passiveMap.get(matchedFirm.id);
+                            const labelSgk = aggrItem.cleanSgk || aggrItem.sgk;
+                            if (prevPassive) {
+                                prevPassive.count += aggrItem.count;
+                                prevPassive.extra += aggrItem.extra;
+                                if (labelSgk && !prevPassive.sgks.includes(labelSgk)) {
+                                    prevPassive.sgks.push(labelSgk);
+                                }
+                            } else {
+                                passiveMap.set(matchedFirm.id, {
+                                    firm: matchedFirm,
+                                    excelName: aggrItem.name,
+                                    sgks: labelSgk ? [labelSgk] : [],
+                                    count: aggrItem.count,
+                                    extra: aggrItem.extra
+                                });
+                            }
                             return;
                         }
-                        updates[matchedFirm.id] = aggrItem.count;
-                        if (aggrItem.extra !== undefined && aggrItem.extra > 0) {
-                            extraUpdates[matchedFirm.id] = aggrItem.extra;
+                        // AYNI SGK satırları aggregateIsgKatipRows içinde tekilleştirildi;
+                        // FARKLI SGK'lar aynı firma kartına bağlıysa (örn. M.B.M. 9 şantiye) çalışan sayıları TOPLANIR!
+                        updates[matchedFirm.id] = (updates[matchedFirm.id] || 0) + aggrItem.count;
+                        if (aggrItem.extra > 0) {
+                            extraUpdates[matchedFirm.id] = (extraUpdates[matchedFirm.id] || 0) + aggrItem.extra;
                         }
                         if (!newUploadedIds.includes(matchedFirm.id)) {
                             newUploadedIds.push(matchedFirm.id);
@@ -907,12 +845,20 @@ const Preparation = () => {
                             name: aggrItem.name,
                             count: aggrItem.count,
                             danger: aggrItem.danger,
-                            sgk: aggrItem.sgk,
+                            sgk: aggrItem.cleanSgk || aggrItem.sgk,
                             cleanSgk: aggrItem.cleanSgk
                         });
                     }
                 });
             }
+
+            const passiveDetected: { firm: Firm; excelName: string; sgk: string; count: number; extra?: number }[] = Array.from(passiveMap.values()).map(p => ({
+                firm: p.firm,
+                excelName: p.excelName,
+                sgk: p.sgks.join(', '),
+                count: p.count,
+                extra: p.extra > 0 ? p.extra : undefined
+            }));
 
             // Eğer Excel'de alt şube varsa ama ana şube Excel'de hiç gelmediyse:
             // Ana şubenin çalışan sayısını 0 yap (ana şube faturalaştırılmasın), sadece alt şubenin faturalaştırılabilmesi için ana firmayı listeye ekle.
@@ -959,7 +905,8 @@ const Preparation = () => {
                 setUnmatchedPage(1);
                 setShowUnmatchedModal(true);
             } else if (passiveDetected.length === 0) {
-                alert(`${matchedCount} firmanın çalışan sayıları SGK sicil no ile eşleştirilerek güncellendi.`);
+                const skippedNote = skippedInactiveCount > 0 ? ` (${skippedInactiveCount} aktif olmayan sözleşme satırı atlandı.)` : '';
+                alert(`${matchedCount} firmanın çalışan sayıları SGK sicil no ile eşleştirilerek güncellendi.${skippedNote}`);
             }
 
         } catch (err) {
