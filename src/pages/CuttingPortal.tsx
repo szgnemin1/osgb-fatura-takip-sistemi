@@ -11,18 +11,18 @@ import {
   Copy,
   Check,
   ClipboardCopy,
-  CheckSquare,
-  Square,
   XCircle,
   History,
   RotateCcw,
   KeyRound,
   ArrowRight,
-  ShieldAlert
+  ArrowLeft,
+  ShieldAlert,
+  AlertTriangle
 } from 'lucide-react';
 import { InvoiceType, ServiceType } from '../types';
 
-// --- YARDIMCI FONKSİYONLAR (Invoices.tsx İle Birebir Aynı) ---
+// --- YARDIMCI FONKSİYONLAR ---
 const numberToTurkishText = (amount: number): string => {
   if (amount === 0) return "SIFIR";
   const ones = ["", "BİR", "İKİ", "ÜÇ", "DÖRT", "BEŞ", "ALTI", "YEDİ", "SEKİZ", "DOKUZ"];
@@ -92,27 +92,30 @@ const safeCopyToClipboard = async (text: string) => {
   }
 };
 
-interface CopyBadgeProps {
+interface CopyActionButtonProps {
   text?: string | number;
-  label?: string;
+  label: string;
+  copiedLabel?: string;
   title?: string;
   className?: string;
   valueToCopy?: string | number;
 }
 
-const CopyBadge: React.FC<CopyBadgeProps> = ({ text, label, title, className = '', valueToCopy }) => {
+const CopyActionButton: React.FC<CopyActionButtonProps> = ({
+  text,
+  label,
+  copiedLabel = 'Kopyalandı!',
+  title,
+  className = '',
+  valueToCopy
+}) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
     window.focus();
     const content = valueToCopy !== undefined ? valueToCopy : text;
-    let val = "";
-    if (typeof content === 'number') {
-      val = content.toFixed(2);
-    } else {
-      val = String(content || "");
-    }
+    const val = typeof content === 'number' ? content.toFixed(2) : String(content || '');
     if (!val) return;
     safeCopyToClipboard(val).then(() => {
       setCopied(true);
@@ -120,37 +123,38 @@ const CopyBadge: React.FC<CopyBadgeProps> = ({ text, label, title, className = '
     });
   };
 
-  const hasLabel = label !== undefined && label !== "";
-
   return (
     <button
       type="button"
       onClick={handleCopy}
-      title={copied ? "Kopyalandı!" : (title || "Kopyala")}
-      className={`inline-flex items-center justify-center gap-0.5 px-1 py-0.5 rounded transition-all duration-150 select-none text-[9px] font-medium leading-none ${
+      title={copied ? 'Kopyalandı!' : (title || label)}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-xl font-bold transition-all duration-150 select-none active:scale-[0.98] ${
         copied
-          ? 'bg-emerald-600 text-white shadow-sm ring-1 ring-emerald-400'
-          : 'bg-slate-800 text-slate-300 hover:text-white border border-slate-700 hover:border-blue-500 hover:bg-slate-700/80'
+          ? 'bg-emerald-600 text-white border border-emerald-400 shadow-md shadow-emerald-900/40'
+          : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 hover:border-blue-400'
       } ${className}`}
     >
-      {copied ? <Check className="w-2.5 h-2.5 shrink-0" /> : <Copy className="w-2.5 h-2.5 shrink-0 opacity-70" />}
-      {hasLabel && <span>{copied ? 'Ok' : label}</span>}
-      {!hasLabel && copied && <span className="text-[8px] font-bold">Ok</span>}
+      {copied ? <Check className="w-4 h-4 shrink-0" /> : <Copy className="w-4 h-4 shrink-0 opacity-85" />}
+      <span className="truncate">{copied ? copiedLabel : label}</span>
     </button>
   );
 };
 
-const InvoiceTypeBadge = ({ type }: { type?: string }) => {
-  if (type === InvoiceType.E_FATURA) {
+const InvoiceTypeBadge = ({ type, large = false }: { type?: string; large?: boolean }) => {
+  const isEFatura = type === InvoiceType.E_FATURA;
+  const sizeClass = large
+    ? 'px-3 py-1.5 text-xs sm:text-sm rounded-xl'
+    : 'px-1.5 py-0.5 text-[10px] rounded';
+  if (isEFatura) {
     return (
-      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-500/20 text-indigo-400 border border-indigo-500/30 whitespace-nowrap">
-        E-FAT
+      <span className={`inline-flex items-center font-extrabold bg-indigo-500/20 text-indigo-300 border border-indigo-400/40 whitespace-nowrap ${sizeClass}`}>
+        {large ? 'E-FATURA' : 'E-FAT'}
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 whitespace-nowrap">
-      E-ARŞ
+    <span className={`inline-flex items-center font-extrabold bg-amber-500/20 text-amber-300 border border-amber-400/40 whitespace-nowrap ${sizeClass}`}>
+      {large ? 'E-ARŞİV' : 'E-ARŞ'}
     </span>
   );
 };
@@ -167,6 +171,7 @@ interface TerminalInvoice {
   credit?: number;
   date: string;
   description: string;
+  category?: string;
   month: number;
   year: number;
   status: 'PENDING' | 'APPROVED';
@@ -174,6 +179,7 @@ interface TerminalInvoice {
     expertShare?: number;
     doctorShare?: number;
     extraItemAmount?: number;
+    isHealthOnlyInvoice?: boolean;
   };
   priorBalance?: number;
   firm?: {
@@ -212,7 +218,8 @@ interface BatchTerminalResponse {
 const TerminalSmartCopyButton: React.FC<{
   inv: TerminalInvoice;
   globalSettings?: any;
-}> = ({ inv, globalSettings }) => {
+  className?: string;
+}> = ({ inv, globalSettings, className = '' }) => {
   const [copied, setCopied] = useState(false);
   const priorBalance = inv.priorBalance || 0;
   const totalDebt = priorBalance + inv.debt;
@@ -244,8 +251,8 @@ const TerminalSmartCopyButton: React.FC<{
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
       });
-    } catch (e) {
-      console.error(e);
+    } catch (err) {
+      console.error(err);
     }
   };
 
@@ -253,20 +260,21 @@ const TerminalSmartCopyButton: React.FC<{
     <button
       type="button"
       onClick={handleSmartTextCopy}
-      className={`p-1 rounded transition-all duration-150 border flex items-center justify-center text-xs font-semibold ${
+      className={`inline-flex items-center justify-center gap-1.5 rounded-xl font-bold transition-all duration-150 border active:scale-[0.98] ${
         copied
-          ? 'bg-emerald-600 text-white border-emerald-500 ring-1 ring-emerald-400'
-          : 'bg-blue-600/90 text-white border-blue-500/60 hover:bg-blue-600 shadow-sm'
-      }`}
+          ? 'bg-emerald-600 text-white border-emerald-400 shadow-md shadow-emerald-900/40'
+          : 'bg-blue-600 hover:bg-blue-500 text-white border-blue-400/60 shadow-sm'
+      } ${className}`}
       title={copied ? "Metin Kopyalandı!" : "Bakiyeyi ve Fatura Metnini Kopyala"}
     >
-      {copied ? <Check className="w-3.5 h-3.5" /> : <ClipboardCopy className="w-3.5 h-3.5" />}
+      {copied ? <Check className="w-4 h-4 shrink-0" /> : <ClipboardCopy className="w-4 h-4 shrink-0" />}
+      <span className="truncate">{copied ? 'Kopyalandı!' : 'Bakiye / Metin Kopyala'}</span>
     </button>
   );
 };
 
 // ==========================================
-// ANA BİLEŞEN: CUTTING PORTAL (Invoices.tsx Birebir Tasarımı)
+// ANA BİLEŞEN: CUTTING PORTAL (Tam Ekran Tek-Tek Fatura Kesim Terminali)
 // ==========================================
 export const CuttingPortal: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -276,13 +284,14 @@ export const CuttingPortal: React.FC = () => {
   const [pinInput, setPinInput] = useState(initialCode);
   const [batchData, setBatchData] = useState<BatchTerminalResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [approving, setApproving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  // Invoices.tsx İle Birebir State'ler
   const [activeTab, setActiveTab] = useState<'PENDING' | 'HISTORY'>('PENDING');
   const [filterType, setFilterType] = useState<'ALL' | InvoiceType>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [currentIndex, setCurrentIndex] = useState(0);
 
   // Veri Çekme
   const fetchTerminalData = async (opCode: string) => {
@@ -356,7 +365,7 @@ export const CuttingPortal: React.FC = () => {
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
   }, [allInvoices]);
 
-  // Filtreleme (Invoices.tsx ile Birebir)
+  // Filtreleme
   const filteredPending = useMemo(() => {
     return pendingInvoices.filter(inv => {
       const matchesType = filterType === 'ALL' || inv.invoiceType === filterType;
@@ -381,103 +390,58 @@ export const CuttingPortal: React.FC = () => {
     });
   }, [approvedInvoices, filterType, searchQuery]);
 
-  // KPI İstatistikleri (Invoices.tsx İle Birebir)
-  const stats = useMemo(() => {
-    let totalCount = 0;
-    let totalAmount = 0;
-    let eFaturaCount = 0;
-    let eFaturaAmount = 0;
-    let eArsivCount = 0;
-    let eArsivAmount = 0;
-    let healthCount = 0;
-    let healthAmount = 0;
+  // currentIndex sınırlarını her zaman geçerli aralıkta tut
+  useEffect(() => {
+    const maxIdx = Math.max(0, filteredPending.length - 1);
+    setCurrentIndex(prev => (prev > maxIdx ? maxIdx : prev < 0 ? 0 : prev));
+  }, [filteredPending.length]);
 
-    pendingInvoices.forEach(inv => {
-      totalCount++;
-      totalAmount += inv.debt;
-      if (inv.invoiceType === InvoiceType.E_FATURA) {
-        eFaturaCount++;
-        eFaturaAmount += inv.debt;
-      } else {
-        eArsivCount++;
-        eArsivAmount += inv.debt;
+  // Klavye kısayolları (ArrowLeft / ArrowRight)
+  useEffect(() => {
+    if (activeTab !== 'PENDING' || filteredPending.length <= 1) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowRight') {
+        setCurrentIndex(prev => Math.min(filteredPending.length - 1, prev + 1));
+      } else if (e.key === 'ArrowLeft') {
+        setCurrentIndex(prev => Math.max(0, prev - 1));
       }
-      const hVal = inv.calculatedDetails?.extraItemAmount || 0;
-      if (hVal > 0) {
-        healthCount++;
-        healthAmount += hVal;
-      }
-    });
-
-    return {
-      totalCount,
-      totalAmount,
-      eFaturaCount,
-      eFaturaAmount,
-      eArsivCount,
-      eArsivAmount,
-      healthCount,
-      healthAmount
     };
-  }, [pendingInvoices]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, filteredPending.length]);
 
-  // Seçim Yönetimi
-  const toggleSelect = (id: string) => {
-    setSelectedIds(prev =>
-      prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
-    );
+  // Global Ayarlar
+  const globalSettings = batchData?.globalSettings || {
+    vatRateExpert: 20,
+    vatRateDoctor: 20,
+    simpleDebtMode: false,
+    bankInfo: ''
   };
-
-  const toggleSelectAll = () => {
-    if (selectedIds.length === filteredPending.length) {
-      setSelectedIds([]);
-    } else {
-      setSelectedIds(filteredPending.map(inv => inv.id));
-    }
-  };
-
-  const selectedTotal = useMemo(() => {
-    return filteredPending
-      .filter(inv => selectedIds.includes(inv.id))
-      .reduce((sum, inv) => sum + inv.debt, 0);
-  }, [filteredPending, selectedIds]);
 
   // Tekli Onay (Cariye İşleme)
   const handleApprove = async (id: string) => {
-    if (!code) return;
+    if (!code || approving) return;
+    setApproving(true);
+    setActionError(null);
     try {
       const res = await fetch('/api/batches/terminal/approve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, transactionId: id })
       });
-      if (res.ok) {
-        setSelectedIds(prev => prev.filter(item => item !== id));
-        fetchTerminalData(code);
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionError(json.error || `Onay hatası (${res.status})`);
+        return;
       }
-    } catch (e) {
+      await fetchTerminalData(code);
+    } catch (e: any) {
       console.error(e);
-    }
-  };
-
-  // Toplu Onay
-  const handleBulkApprove = async () => {
-    if (!code || selectedIds.length === 0) return;
-    if (!window.confirm(`Seçilen ${selectedIds.length} adet faturayı onaylayıp cariye işlemek istediğinize emin misiniz?`)) {
-      return;
-    }
-    try {
-      const res = await fetch('/api/batches/terminal/approve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, transactionIds: selectedIds })
-      });
-      if (res.ok) {
-        setSelectedIds([]);
-        fetchTerminalData(code);
-      }
-    } catch (e) {
-      console.error(e);
+      setActionError(e?.message || 'Sunucuya ulaşılamadı.');
+    } finally {
+      setApproving(false);
     }
   };
 
@@ -491,80 +455,114 @@ export const CuttingPortal: React.FC = () => {
         body: JSON.stringify({ code, transactionId: id })
       });
       if (res.ok) {
-        fetchTerminalData(code);
+        await fetchTerminalData(code);
       }
     } catch (e) {
       console.error(e);
     }
   };
 
-  // Global Ayarlar
-  const globalSettings = batchData?.globalSettings || {
-    vatRateExpert: 20,
-    vatRateDoctor: 20,
-    simpleDebtMode: false,
-    bankInfo: ''
+  // Aktif kartın tutar kırılımı
+  const computeShares = (inv: TerminalInvoice) => {
+    const firm = inv.firm;
+    const isHealthInvoice =
+      inv.category === 'HEALTH_EXAM' ||
+      inv.calculatedDetails?.isHealthOnlyInvoice ||
+      (inv.description && inv.description.toLowerCase().includes('sağlık tetkik'));
+
+    let expertVal = isHealthInvoice ? 0 : (inv.calculatedDetails?.expertShare || 0);
+    let doctorVal = isHealthInvoice ? 0 : (inv.calculatedDetails?.doctorShare || 0);
+    const healthVal = isHealthInvoice
+      ? (inv.calculatedDetails?.extraItemAmount || inv.debt)
+      : (inv.calculatedDetails?.extraItemAmount || 0);
+
+    if (!isHealthInvoice && expertVal === 0 && doctorVal === 0 && firm) {
+      let eRate = firm.expertPercentage ?? 50;
+      let dRate = firm.doctorPercentage ?? 50;
+      if (firm.serviceType === ServiceType.EXPERT_ONLY) {
+        dRate = 0;
+        eRate = 100;
+      }
+      if (firm.serviceType === ServiceType.DOCTOR_ONLY) {
+        eRate = 0;
+        dRate = 100;
+      }
+
+      const vatExpert = globalSettings?.vatRateExpert ?? 20;
+      const vatDoctor = globalSettings?.vatRateDoctor ?? 20;
+
+      if (firm.serviceType === ServiceType.EXPERT_ONLY) {
+        expertVal = inv.debt / (1 + vatExpert / 100);
+      } else if (firm.serviceType === ServiceType.DOCTOR_ONLY) {
+        doctorVal = inv.debt / (1 + vatDoctor / 100);
+      } else {
+        const grossExpert = inv.debt * (eRate / 100);
+        const grossDoctor = inv.debt * (dRate / 100);
+        expertVal = grossExpert / (1 + vatExpert / 100);
+        doctorVal = grossDoctor / (1 + vatDoctor / 100);
+      }
+    }
+
+    return { expertVal, doctorVal, healthVal, hasHealth: healthVal > 0 };
   };
 
   // --- EĞER KOD GİRİLMEDİYSE: 4 HANELİ GÜVENLİK GİRİŞ EKRANI ---
   if (!batchData) {
     return (
-      <div className="h-full w-full bg-slate-950 flex items-center justify-center p-4">
-        <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-2xl relative overflow-hidden">
+      <div className="h-[100dvh] w-full bg-slate-950 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-6 sm:p-8 shadow-2xl">
           <div className="flex flex-col items-center text-center mb-6">
-            <div className="p-3.5 bg-blue-500/10 border border-blue-500/30 rounded-2xl text-blue-400 mb-3 shadow-inner">
-              <KeyRound className="w-8 h-8" />
+            <div className="p-4 bg-blue-500/10 border border-blue-500/30 rounded-2xl text-blue-400 mb-3 shadow-inner">
+              <KeyRound className="w-9 h-9" />
             </div>
-            <h2 className="text-lg font-bold text-slate-100">Fatura Kesim Terminali</h2>
-            <p className="text-xs text-slate-400 mt-1">
+            <h2 className="text-xl font-bold text-slate-100">Fatura Kesim Terminali</h2>
+            <p className="text-sm text-slate-400 mt-1">
               Lütfen size iletilen 4 haneli güvenlik şifrenizi girin.
             </p>
           </div>
 
           {error && (
-            <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl flex items-center gap-2 text-rose-300 text-xs">
-              <ShieldAlert className="w-4 h-4 shrink-0 text-rose-400" />
+            <div className="mb-4 p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl flex items-center gap-2 text-rose-300 text-xs sm:text-sm">
+              <ShieldAlert className="w-5 h-5 shrink-0 text-rose-400" />
               <span>{error}</span>
             </div>
           )}
 
           <form onSubmit={handlePinSubmit} className="space-y-4">
             <div>
-              <label className="block text-[11px] font-semibold text-slate-300 mb-1.5 text-center tracking-wider">
+              <label className="block text-xs font-semibold text-slate-300 mb-1.5 text-center tracking-wider">
                 4 HANELİ GÜVENLİK ŞİFRESİ
               </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  maxLength={4}
-                  value={pinInput}
-                  onChange={e => setPinInput(e.target.value.replace(/\D/g, ''))}
-                  placeholder="••••"
-                  autoFocus
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-center text-2xl font-mono font-bold tracking-[0.4em] text-blue-300 placeholder-slate-700 outline-none focus:border-blue-500 transition-colors shadow-inner"
-                />
-              </div>
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={4}
+                value={pinInput}
+                onChange={e => setPinInput(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••"
+                autoFocus
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-4 text-center text-3xl font-mono font-bold tracking-[0.45em] text-blue-300 placeholder-slate-700 outline-none focus:border-blue-500 transition-colors shadow-inner"
+              />
             </div>
 
             <button
               type="submit"
               disabled={loading || pinInput.trim().length !== 4}
-              className="w-full bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-semibold py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 shadow-lg shadow-blue-500/20 transition-all disabled:opacity-50"
+              className="w-full min-h-[54px] bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold py-3 rounded-xl text-base flex items-center justify-center gap-2 shadow-lg shadow-blue-500/20 transition-all disabled:opacity-50"
             >
               {loading ? (
                 <span>Kontrol Ediliyor...</span>
               ) : (
                 <>
                   <span>Giriş Yap & Faturaları Getir</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
+                  <ArrowRight className="w-5 h-5" />
                 </>
               )}
             </button>
           </form>
 
-          <p className="text-[11px] text-slate-500 text-center mt-5">
+          <p className="text-xs text-slate-500 text-center mt-5">
             Güvenlik gereği şifreler 4 haneli olup yöneticiniz tarafından yenilenebilir.
           </p>
         </div>
@@ -572,57 +570,42 @@ export const CuttingPortal: React.FC = () => {
     );
   }
 
-  // --- KOD GİRİLDİĞİNDE: Invoices.tsx İLE BİREBİR AYNI TASARIM ---
   const progressPercent = batchData.totalCount > 0
     ? Math.round((batchData.approvedCount / batchData.totalCount) * 100)
     : 0;
+  const activeInvoice = filteredPending[currentIndex] || null;
+  const activeShares = activeInvoice ? computeShares(activeInvoice) : null;
 
   return (
-    <div className="h-full flex flex-col p-2 space-y-2 overflow-hidden bg-slate-950">
-      {/* --- ÜST BAŞLIK VE KONTROLLER (Invoices.tsx Birebir) --- */}
-      <div className="flex flex-col gap-2 shrink-0">
-        <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/90 border border-slate-800 p-2 rounded-xl shadow-lg">
-          
-          {/* Sol: Başlık ve İlerleme Rozeti */}
-          <div className="flex items-center gap-2">
-            <div className="p-1.5 bg-blue-500/10 border border-blue-500/30 rounded-lg text-blue-400">
+    <div className="h-[100dvh] w-full flex flex-col overflow-hidden bg-slate-950 text-slate-100">
+      {/* --- KOMPAKT ÜST BAR --- */}
+      <header className="shrink-0 bg-slate-900/95 border-b border-slate-800 px-2 sm:px-4 py-2 shadow-lg">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Sol: Operatör + İlerleme */}
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="p-1.5 bg-blue-500/10 border border-blue-500/30 rounded-lg text-blue-400 shrink-0">
               <Receipt className="w-4 h-4" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-base font-bold text-slate-100 tracking-tight">Kesilecek Faturalar</h1>
-                <span className="text-[10px] bg-blue-500/20 text-blue-400 px-2 py-0.5 rounded-full font-semibold border border-blue-500/30">
-                  {stats.totalCount} Taslak
-                </span>
-
-                {/* Operatör Bilgi Rozeti */}
-                <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 px-2.5 py-0.5 rounded-full text-xs">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  <span className="text-slate-200 font-bold">{batchData.operatorName}</span>
-                  <span className="text-blue-400 font-mono text-[11px] font-bold tracking-wider">(Şifre: {code})</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBatchData(null);
-                      setCode('');
-                      setSearchParams({});
-                    }}
-                    className="text-slate-500 hover:text-slate-300 ml-1 text-[10px] underline"
-                    title="Kodu Değiştir"
-                  >
-                    Değiştir
-                  </button>
-                </div>
-              </div>
+            <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 px-2.5 py-1 rounded-full text-xs shrink-0">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span className="text-slate-100 font-bold">{batchData.operatorName}</span>
+              <span className="text-blue-400 font-mono text-[11px] font-bold">({code})</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setBatchData(null);
+                  setCode('');
+                  setSearchParams({});
+                }}
+                className="text-slate-400 hover:text-white ml-1 text-[11px] underline"
+                title="Kodu Değiştir"
+              >
+                Değiştir
+              </button>
             </div>
-          </div>
 
-          {/* Sağ: Tab ve Filtre Seçicileri (Invoices.tsx İle Birebir) */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {/* Canlı İlerleme Çubuğu */}
-            <div className="hidden sm:flex items-center gap-2 bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 text-xs">
-              <span className="text-slate-400 text-[11px]">İlerleme:</span>
-              <div className="w-20 bg-slate-800 h-2 rounded-full overflow-hidden">
+            <div className="flex items-center gap-2 bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 text-xs shrink-0">
+              <div className="w-16 sm:w-24 bg-slate-800 h-2 rounded-full overflow-hidden">
                 <div
                   className="bg-emerald-500 h-full transition-all duration-300 rounded-full"
                   style={{ width: `${progressPercent}%` }}
@@ -632,660 +615,434 @@ export const CuttingPortal: React.FC = () => {
                 {batchData.approvedCount}/{batchData.totalCount} (%{progressPercent})
               </span>
             </div>
+          </div>
 
-            {/* Tab Switcher */}
-            <div className="flex bg-slate-950 p-0.5 rounded-lg border border-slate-800">
+          {/* Sağ: Sekmeler, Filtre, Arama */}
+          <div className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-initial justify-end">
+            <div className="flex bg-slate-950 p-0.5 rounded-lg border border-slate-800 shrink-0">
               <button
                 type="button"
                 onClick={() => setActiveTab('PENDING')}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition-all ${
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold transition-all ${
                   activeTab === 'PENDING'
                     ? 'bg-blue-600 text-white shadow-sm'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Receipt className="w-3 h-3" />
-                <span>Bekleyenler ({pendingInvoices.length})</span>
+                <Receipt className="w-3.5 h-3.5" />
+                <span>Bekleyen ({pendingInvoices.length})</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('HISTORY')}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition-all ${
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold transition-all ${
                   activeTab === 'HISTORY'
                     ? 'bg-blue-600 text-white shadow-sm'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <History className="w-3 h-3" />
+                <History className="w-3.5 h-3.5" />
                 <span>Kestiklerim ({approvedInvoices.length})</span>
               </button>
             </div>
 
-            {/* Fatura Tipi Filtresi */}
-            <div className="relative">
-              <Filter className="absolute left-2 top-2 w-3 h-3 text-slate-500 pointer-events-none" />
+            <div className="relative shrink-0">
+              <Filter className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500 pointer-events-none" />
               <select
                 value={filterType}
-                onChange={e => setFilterType(e.target.value as any)}
-                className="bg-slate-950 border border-slate-700 text-slate-200 text-xs rounded-lg pl-6 pr-2.5 py-1 outline-none cursor-pointer hover:border-blue-500 transition-colors"
+                onChange={e => {
+                  setFilterType(e.target.value as any);
+                  setCurrentIndex(0);
+                }}
+                className="bg-slate-950 border border-slate-700 text-slate-200 text-xs rounded-lg pl-7 pr-2 py-1.5 outline-none cursor-pointer hover:border-blue-500 transition-colors"
               >
                 <option value="ALL">Tümü</option>
                 <option value={InvoiceType.E_FATURA}>E-Fatura</option>
                 <option value={InvoiceType.E_ARSIV}>E-Arşiv</option>
               </select>
             </div>
-          </div>
-        </div>
 
-        {/* --- KPI ÖZET KARTLARI (Invoices.tsx Birebir) --- */}
-        {activeTab === 'PENDING' && (
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-            <div className="bg-slate-900/80 border border-slate-800 px-2.5 py-1.5 rounded-lg flex items-center justify-between shadow-sm">
-              <span className="text-[11px] text-slate-400">Toplam Bekleyen ({stats.totalCount})</span>
-              <span className="text-xs font-bold font-mono text-slate-100">{formatCurrency(stats.totalAmount)}</span>
-            </div>
-
-            <div className="bg-slate-900/80 border border-slate-800 px-2.5 py-1.5 rounded-lg flex items-center justify-between shadow-sm">
-              <span className="text-[11px] text-indigo-400">E-Fatura ({stats.eFaturaCount})</span>
-              <span className="text-xs font-bold font-mono text-indigo-300">{formatCurrency(stats.eFaturaAmount)}</span>
-            </div>
-
-            <div className="bg-slate-900/80 border border-slate-800 px-2.5 py-1.5 rounded-lg flex items-center justify-between shadow-sm">
-              <span className="text-[11px] text-amber-400">E-Arşiv ({stats.eArsivCount})</span>
-              <span className="text-xs font-bold font-mono text-amber-300">{formatCurrency(stats.eArsivAmount)}</span>
-            </div>
-
-            <div className="bg-slate-900/80 border border-slate-800 px-2.5 py-1.5 rounded-lg flex items-center justify-between shadow-sm">
-              <span className="text-[11px] text-emerald-400">Sağlık ({stats.healthCount})</span>
-              <span className="text-xs font-bold font-mono text-emerald-300">{formatCurrency(stats.healthAmount)}</span>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* --- ANA TABLO KARTI (Invoices.tsx Birebir) --- */}
-      <div className="flex-1 bg-slate-900/90 border border-slate-800 rounded-xl overflow-hidden shadow-xl flex flex-col min-h-0">
-        
-        {/* --- ARAMA & TOPLU İŞLEM ARAÇ ÇUBUĞU --- */}
-        <div className="px-2.5 py-1.5 bg-slate-950/60 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          
-          {/* Canlı Arama */}
-          <div className="relative flex-1 min-w-[180px] max-w-sm">
-            <Search className="absolute left-2.5 top-2 w-3.5 h-3.5 text-slate-500" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              placeholder="Firma Adı, VKN veya Açıklama ara..."
-              className="w-full bg-slate-900 border border-slate-700/80 rounded-lg pl-7 pr-6 py-1 text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-blue-500 transition-colors"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2 top-1.5 text-slate-500 hover:text-slate-300"
-                title="Temizle"
-              >
-                <XCircle className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          {/* Çoklu Seçim Aksiyonları */}
-          {activeTab === 'PENDING' && (
-            <div className="flex items-center gap-1.5">
-              {selectedIds.length > 0 ? (
-                <div className="flex items-center gap-1.5 bg-blue-950/50 border border-blue-500/30 px-2 py-0.5 rounded-lg">
-                  <span className="text-xs font-semibold text-blue-300">
-                    {selectedIds.length} Seçildi <span className="text-slate-400 font-normal font-mono">({formatCurrency(selectedTotal)})</span>
-                  </span>
-                  <div className="h-3.5 w-px bg-blue-500/30 mx-0.5" />
-                  <button
-                    type="button"
-                    onClick={handleBulkApprove}
-                    className="text-xs bg-emerald-600 hover:bg-emerald-500 text-white px-2 py-0.5 rounded flex items-center gap-1 font-semibold transition-all shadow-sm"
-                  >
-                    <CheckCircle className="w-3 h-3" />
-                    <span>Onayla</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedIds([])}
-                    className="text-[11px] text-slate-400 hover:text-slate-200 px-1"
-                  >
-                    Temizle
-                  </button>
-                </div>
-              ) : (
-                <span className="text-[11px] text-slate-500 hidden sm:inline">
-                  {filteredPending.length} fatura
-                </span>
+            <div className="relative flex-1 min-w-[140px] sm:w-48">
+              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={e => {
+                  setSearchQuery(e.target.value);
+                  setCurrentIndex(0);
+                }}
+                placeholder="Firma / VKN ara..."
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-7 pr-7 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-blue-500 transition-colors"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setCurrentIndex(0);
+                  }}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
+                  title="Temizle"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                </button>
               )}
-
-              {/* Mobilde Tümünü Seç Butonu */}
-              <button
-                type="button"
-                onClick={toggleSelectAll}
-                className="md:hidden text-xs text-slate-400 border border-slate-700 bg-slate-900 px-2 py-1 rounded-lg"
-              >
-                {selectedIds.length === filteredPending.length && filteredPending.length > 0 ? "Kaldır" : "Tümünü Seç"}
-              </button>
             </div>
-          )}
+          </div>
         </div>
+      </header>
 
-        {/* ======================================================== */}
-        {/* --- TAB 1: BEKLEYEN FATURALAR (DESKTOP TABLO) --- */}
-        {/* ======================================================== */}
-        {activeTab === 'PENDING' && (
-          <>
-            {/* Desktop Table View */}
-            <div className="hidden md:block flex-1 overflow-auto bg-slate-950/30">
-              <table className="w-full table-fixed text-left border-collapse text-xs">
-                <thead className="sticky top-0 bg-slate-900 z-10 border-b border-slate-800 shadow-sm">
-                  <tr className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                    <th className="py-2 px-1 w-8 text-center">
-                      <button
-                        type="button"
-                        onClick={toggleSelectAll}
-                        className="hover:text-white transition-colors"
-                        title={selectedIds.length === filteredPending.length && filteredPending.length > 0 ? "Kaldır" : "Tümünü Seç"}
+      {/* ======================================================== */}
+      {/* --- TAB 1: TEK TEK TAM EKRAN FATURA KESİM KOKPİTİ --- */}
+      {/* ======================================================== */}
+      {activeTab === 'PENDING' && (
+        <main className="flex-1 min-h-0 w-full flex flex-col p-2 sm:p-4 overflow-hidden">
+          {activeInvoice && activeShares ? (
+            <section
+              key={activeInvoice.id}
+              data-testid="active-invoice-card"
+              className="flex-1 min-h-0 w-full bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            >
+              {/* KAYDIRILABİLİR ANA İÇERİK (Asla alt barın üstüne taşmaz) */}
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 lg:p-6 flex flex-col gap-3 sm:gap-4">
+                {/* 1. ÜST SATIR: Sayaç + Fatura Tipi + Firma Adı + Kopyala */}
+                <div className="shrink-0 space-y-2.5 sm:space-y-3 border-b border-slate-800 pb-3 sm:pb-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        data-testid="invoice-counter"
+                        className="inline-flex items-center px-3 py-1.5 rounded-xl bg-blue-600/20 text-blue-300 border border-blue-500/40 font-mono text-sm sm:text-base font-extrabold"
                       >
-                        {selectedIds.length === filteredPending.length && filteredPending.length > 0 ? (
-                          <CheckSquare className="w-3.5 h-3.5 text-blue-500" />
-                        ) : (
-                          <Square className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                    </th>
-                    <th className="py-2 px-2">Firma Bilgisi & Detay</th>
-                    <th className="py-2 px-1 text-center w-24">
-                      <div className="flex items-center justify-center gap-1 text-blue-400">
-                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500" />
-                        <span>Uzman</span>
-                      </div>
-                    </th>
-                    <th className="py-2 px-1 text-center w-24">
-                      <div className="flex items-center justify-center gap-1 text-purple-400">
-                        <span className="w-1.5 h-1.5 rounded-full bg-purple-500" />
-                        <span>Hekim</span>
-                      </div>
-                    </th>
-                    <th className="py-2 px-1 text-center w-24">
-                      <div className="flex items-center justify-center gap-1 text-emerald-400">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                        <span>Sağlık</span>
-                      </div>
-                    </th>
-                    <th className="py-2 px-2 text-right w-28">Toplam</th>
-                    <th className="py-2 px-1 text-center w-16">Tip</th>
-                    <th className="py-2 px-2 text-right w-24">İşlem</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {filteredPending.map(inv => {
-                    const firm = inv.firm;
-                    const isHealthInvoice = inv.category === 'HEALTH_EXAM' || 
-                                           inv.calculatedDetails?.isHealthOnlyInvoice || 
-                                           (inv.description && inv.description.toLowerCase().includes('sağlık tetkik'));
-
-                    let expertVal = isHealthInvoice ? 0 : (inv.calculatedDetails?.expertShare || 0);
-                    let doctorVal = isHealthInvoice ? 0 : (inv.calculatedDetails?.doctorShare || 0);
-                    let healthVal = isHealthInvoice 
-                      ? (inv.calculatedDetails?.extraItemAmount || inv.debt) 
-                      : (inv.calculatedDetails?.extraItemAmount || 0);
-
-                    if (!isHealthInvoice && expertVal === 0 && doctorVal === 0 && firm) {
-                      let eRate = firm.expertPercentage ?? 50;
-                      let dRate = firm.doctorPercentage ?? 50;
-                      if (firm.serviceType === ServiceType.EXPERT_ONLY) {
-                        dRate = 0;
-                        eRate = 100;
-                      }
-                      if (firm.serviceType === ServiceType.DOCTOR_ONLY) {
-                        eRate = 0;
-                        dRate = 100;
-                      }
-
-                      const vatExpert = globalSettings?.vatRateExpert ?? 20;
-                      const vatDoctor = globalSettings?.vatRateDoctor ?? 20;
-
-                      if (firm.serviceType === ServiceType.EXPERT_ONLY) {
-                        expertVal = inv.debt / (1 + vatExpert / 100);
-                      } else if (firm.serviceType === ServiceType.DOCTOR_ONLY) {
-                        doctorVal = inv.debt / (1 + vatDoctor / 100);
-                      } else {
-                        const grossExpert = inv.debt * (eRate / 100);
-                        const grossDoctor = inv.debt * (dRate / 100);
-                        expertVal = grossExpert / (1 + vatExpert / 100);
-                        doctorVal = grossDoctor / (1 + vatDoctor / 100);
-                      }
-                    }
-
-                    const hasHealth = healthVal > 0;
-                    const isSelected = selectedIds.includes(inv.id);
-
-                    return (
-                      <tr
-                        key={inv.id}
-                        className={`transition-colors group ${
-                          isSelected
-                            ? 'bg-blue-950/25 border-l-2 border-l-blue-500'
-                            : 'hover:bg-slate-800/40'
-                        }`}
-                      >
-                        {/* Checkbox */}
-                        <td className="py-1.5 px-1 text-center">
-                          <button
-                            type="button"
-                            onClick={() => toggleSelect(inv.id)}
-                            className="text-slate-500 hover:text-blue-400"
-                          >
-                            {isSelected ? (
-                              <CheckSquare className="w-3.5 h-3.5 text-blue-500" />
-                            ) : (
-                              <Square className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                        </td>
-
-                        {/* Firma Bilgisi & İlgili Rozetler */}
-                        <td className="py-1.5 px-2 overflow-hidden">
-                          <div className="flex flex-col gap-0.5">
-                            <span
-                              className="font-semibold text-slate-100 text-xs truncate select-text cursor-text"
-                              title={inv.firmName}
-                            >
-                              {inv.firmName}
-                            </span>
-
-                            {/* VKN, Adres ve Açıklama Satırı */}
-                            <div className="flex items-center gap-1 text-[10px] text-slate-400 overflow-hidden">
-                              {inv.taxNumber && (
-                                <div className="inline-flex items-center gap-0.5 bg-slate-900 border border-slate-800 px-1 py-0.2 rounded shrink-0">
-                                  <span className="text-slate-500 font-mono text-[9px]">VKN:</span>
-                                  <span className="font-mono text-slate-300 select-text cursor-text">{inv.taxNumber}</span>
-                                  <CopyBadge text={inv.taxNumber} label="" title="VKN Kopyala" className="border-0 bg-transparent p-0" />
-                                </div>
-                              )}
-
-                              {inv.address && (
-                                <div className="inline-flex items-center gap-0.5 bg-slate-900 border border-slate-800 px-1 py-0.2 rounded truncate max-w-[150px]">
-                                  <span className="truncate select-text cursor-text" title={inv.address}>
-                                    {inv.address}
-                                  </span>
-                                  <CopyBadge text={inv.address} label="" title="Adresi Kopyala" className="border-0 bg-transparent p-0 shrink-0" />
-                                </div>
-                              )}
-
-                              {inv.description && (
-                                <span className="text-[10px] text-slate-500 italic truncate max-w-[140px] select-text cursor-text" title={inv.description}>
-                                  {inv.description}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* UZMAN HİZMETİ */}
-                        <td className="py-1.5 px-1 text-center">
-                          <div className="flex flex-col items-center justify-center gap-0.5 bg-slate-900/60 border border-slate-800/80 px-1 py-0.5 rounded">
-                            <span className="font-mono text-[11px] font-semibold text-slate-200 select-text cursor-text">
-                              {formatCurrency(expertVal)}
-                            </span>
-                            <div className="flex items-center gap-1">
-                              <CopyBadge text={expertVal} label="" title="Uzman Tutarını (Sayı) Kopyala" />
-                              <CopyBadge
-                                valueToCopy="İŞ GÜVENLİĞİ UZMANI HİZMET BEDELİ"
-                                label="M"
-                                title="İş Güvenliği Uzmanı Metnini Kopyala"
-                                className="bg-blue-500/10 text-blue-400 border-blue-500/30 hover:bg-blue-500/20"
-                              />
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* HEKİM HİZMETİ */}
-                        <td className="py-1.5 px-1 text-center">
-                          <div className="flex flex-col items-center justify-center gap-0.5 bg-slate-900/60 border border-slate-800/80 px-1 py-0.5 rounded">
-                            <span className="font-mono text-[11px] font-semibold text-slate-200 select-text cursor-text">
-                              {formatCurrency(doctorVal)}
-                            </span>
-                            <div className="flex items-center gap-1">
-                              <CopyBadge text={doctorVal} label="" title="Hekim Tutarını (Sayı) Kopyala" />
-                              <CopyBadge
-                                valueToCopy="İŞYERİ HEKİMLİĞİ HİZMET BEDELİ"
-                                label="M"
-                                title="İşyeri Hekimliği Metnini Kopyala"
-                                className="bg-purple-500/10 text-purple-400 border-purple-500/30 hover:bg-purple-500/20"
-                              />
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* SAĞLIK HİZMETİ */}
-                        <td className="py-1.5 px-1 text-center">
-                          <div
-                            className={`flex flex-col items-center justify-center gap-0.5 px-1 py-0.5 rounded border transition-all ${
-                              hasHealth
-                                ? 'bg-emerald-950/40 border-emerald-500/60 shadow-sm ring-1 ring-emerald-500/30'
-                                : 'bg-slate-900/60 border-slate-800/80'
-                            }`}
-                          >
-                            <span
-                              className={`font-mono text-[11px] font-semibold select-text cursor-text ${
-                                hasHealth ? 'text-emerald-300 font-bold' : 'text-slate-400'
-                              }`}
-                            >
-                              {formatCurrency(healthVal)}
-                            </span>
-                            <div className="flex items-center gap-1">
-                              <CopyBadge text={healthVal} label="" title="Sağlık Tutarını (Sayı) Kopyala" />
-                              <CopyBadge
-                                valueToCopy="SAĞLIK HİZMETİ"
-                                label="M"
-                                title="Sağlık Hizmeti Metnini Kopyala"
-                                className="bg-emerald-500/10 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20"
-                              />
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* TOPLAM TUTAR */}
-                        <td className="py-1.5 px-2 text-right">
-                          <div className="flex flex-col items-end gap-0.5">
-                            <span className="font-bold text-slate-100 text-xs font-mono tracking-tight select-text cursor-text">
-                              {formatCurrency(inv.debt)}
-                            </span>
-                            <div className="flex items-center gap-1">
-                              <CopyBadge text={inv.debt} label="" title="Toplam Tutarı (Sayı) Kopyala" />
-                              <CopyBadge
-                                valueToCopy={numberToTurkishText(inv.debt)}
-                                label="Yazı"
-                                title="Yazıyla Tutarı Kopyala"
-                                className="bg-slate-800 text-slate-300 hover:text-white border-slate-700"
-                              />
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* FATURA TİPİ */}
-                        <td className="py-1.5 px-1 text-center">
-                          <InvoiceTypeBadge type={inv.invoiceType} />
-                        </td>
-
-                        {/* İŞLEMLER */}
-                        <td className="py-1.5 px-2 text-right">
-                          <div className="flex items-center justify-end gap-1">
-                            <TerminalSmartCopyButton
-                              inv={inv}
-                              globalSettings={globalSettings}
-                            />
-                            <button
-                              type="button"
-                              onClick={() => handleApprove(inv.id)}
-                              className="p-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded shadow-sm transition-all active:scale-95"
-                              title="Bu Faturayı Kestim (Onayla)"
-                            >
-                              <CheckCircle className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-
-                  {filteredPending.length === 0 && (
-                    <tr>
-                      <td colSpan={8} className="p-8 text-center text-slate-400">
-                        <div className="flex flex-col items-center justify-center gap-1.5">
-                          <Receipt className="w-6 h-6 text-slate-600" />
-                          <p className="text-xs font-medium">Size atanan bekleyen fatura bulunamadı veya tümünü kestiniz!</p>
-                          {searchQuery && (
-                            <button
-                              type="button"
-                              onClick={() => setSearchQuery('')}
-                              className="text-[11px] text-blue-400 hover:underline"
-                            >
-                              Aramayı temizle
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Mobile Card View (Invoices.tsx Birebir) */}
-            <div className="md:hidden flex-1 overflow-y-auto p-2 space-y-2 bg-slate-950/40">
-              {filteredPending.map(inv => {
-                const firm = inv.firm;
-                const isHealthInvoice = inv.category === 'HEALTH_EXAM' || 
-                                       inv.calculatedDetails?.isHealthOnlyInvoice || 
-                                       (inv.description && inv.description.toLowerCase().includes('sağlık tetkik'));
-
-                let expertVal = isHealthInvoice ? 0 : (inv.calculatedDetails?.expertShare || 0);
-                let doctorVal = isHealthInvoice ? 0 : (inv.calculatedDetails?.doctorShare || 0);
-                let healthVal = isHealthInvoice 
-                  ? (inv.calculatedDetails?.extraItemAmount || inv.debt) 
-                  : (inv.calculatedDetails?.extraItemAmount || 0);
-
-                if (!isHealthInvoice && expertVal === 0 && doctorVal === 0 && firm) {
-                  let eRate = firm.expertPercentage ?? 50;
-                  let dRate = firm.doctorPercentage ?? 50;
-                  const vatExpert = globalSettings?.vatRateExpert ?? 20;
-                  const vatDoctor = globalSettings?.vatRateDoctor ?? 20;
-
-                  if (firm.serviceType === ServiceType.EXPERT_ONLY) {
-                    expertVal = inv.debt / (1 + vatExpert / 100);
-                  } else if (firm.serviceType === ServiceType.DOCTOR_ONLY) {
-                    doctorVal = inv.debt / (1 + vatDoctor / 100);
-                  } else {
-                    const grossExpert = inv.debt * (eRate / 100);
-                    const grossDoctor = inv.debt * (dRate / 100);
-                    expertVal = grossExpert / (1 + vatExpert / 100);
-                    doctorVal = grossDoctor / (1 + vatDoctor / 100);
-                  }
-                }
-                const hasHealth = healthVal > 0;
-                const isSelected = selectedIds.includes(inv.id);
-
-                return (
-                  <div
-                    key={inv.id}
-                    className={`bg-slate-900 rounded-lg p-2.5 border transition-all ${
-                      isSelected
-                        ? 'border-blue-500 shadow-md shadow-blue-500/10'
-                        : 'border-slate-800'
-                    }`}
-                  >
-                    {/* Header */}
-                    <div className="flex justify-between items-start gap-1.5 mb-2">
-                      <div className="flex items-start gap-2 flex-1 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => toggleSelect(inv.id)}
-                          className="text-slate-400 mt-0.5"
-                        >
-                          {isSelected ? (
-                            <CheckSquare className="w-4 h-4 text-blue-500" />
-                          ) : (
-                            <Square className="w-4 h-4" />
-                          )}
-                        </button>
-                        <div className="min-w-0 flex-1">
-                          <h4 className="font-bold text-slate-100 text-xs truncate select-text">
-                            {inv.firmName}
-                          </h4>
-                          <div className="flex flex-wrap items-center gap-1 mt-0.5">
-                            <InvoiceTypeBadge type={inv.invoiceType} />
-                            {inv.taxNumber && (
-                              <div className="inline-flex items-center gap-0.5 text-[9px] bg-slate-950 border border-slate-800 px-1 py-0.2 rounded text-slate-400 font-mono">
-                                <span>VKN: {inv.taxNumber}</span>
-                                <CopyBadge text={inv.taxNumber} label="" title="VKN Kopyala" className="border-0 bg-transparent p-0" />
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="text-right shrink-0">
-                        <div className="text-xs font-bold text-slate-100 font-mono">
-                          {formatCurrency(inv.debt)}
-                        </div>
-                        <div className="flex justify-end gap-1 mt-0.5">
-                          <CopyBadge text={inv.debt} label="" />
-                          <CopyBadge
-                            valueToCopy={numberToTurkishText(inv.debt)}
-                            label="Yazı"
-                            className="text-[8px]"
-                          />
-                        </div>
-                      </div>
+                        {currentIndex + 1} / {filteredPending.length}
+                      </span>
+                      <InvoiceTypeBadge type={activeInvoice.invoiceType} large />
                     </div>
+                    {activeInvoice.description && (
+                      <span className="text-xs sm:text-sm text-slate-300 italic bg-slate-950/70 border border-slate-800 px-3 py-1 rounded-xl max-w-full truncate">
+                        {activeInvoice.description}
+                      </span>
+                    )}
+                  </div>
 
-                    {/* Detay Grid: Uzman, Hekim, Sağlık */}
-                    <div className="grid grid-cols-3 gap-1 mb-2">
-                      <div className="flex flex-col items-center bg-slate-950 p-1.5 rounded border border-slate-800">
-                        <span className="text-[9px] text-blue-400 font-medium">UZMAN</span>
-                        <span className="text-[11px] font-semibold text-slate-200 font-mono my-0.5">
-                          {formatCurrency(expertVal)}
-                        </span>
-                        <div className="flex gap-1">
-                          <CopyBadge text={expertVal} label="" className="scale-90" />
-                          <CopyBadge
-                            valueToCopy="İŞ GÜVENLİĞİ UZMANI HİZMET BEDELİ"
-                            label="M"
-                            className="scale-90 bg-blue-500/10 text-blue-400 border-blue-500/30"
-                          />
-                        </div>
-                      </div>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
+                    <h1 className="text-lg sm:text-2xl lg:text-3xl font-extrabold text-white leading-tight break-words select-text flex-1">
+                      {activeInvoice.firmName}
+                    </h1>
+                    <CopyActionButton
+                      text={activeInvoice.firmName}
+                      label="Firma Adını Kopyala"
+                      title="Firma Adını Kopyala"
+                      className="min-h-[44px] sm:min-h-[48px] px-4 text-xs sm:text-sm shrink-0"
+                    />
+                  </div>
 
-                      <div className="flex flex-col items-center bg-slate-950 p-1.5 rounded border border-slate-800">
-                        <span className="text-[9px] text-purple-400 font-medium">HEKİM</span>
-                        <span className="text-[11px] font-semibold text-slate-200 font-mono my-0.5">
-                          {formatCurrency(doctorVal)}
-                        </span>
-                        <div className="flex gap-1">
-                          <CopyBadge text={doctorVal} label="" className="scale-90" />
-                          <CopyBadge
-                            valueToCopy="İŞYERİ HEKİMLİĞİ HİZMET BEDELİ"
-                            label="M"
-                            className="scale-90 bg-purple-500/10 text-purple-400 border-purple-500/30"
-                          />
-                        </div>
-                      </div>
-
-                      <div
-                        className={`flex flex-col items-center p-1.5 rounded border ${
-                          hasHealth
-                            ? 'bg-emerald-950/40 border-emerald-500/60 shadow-sm ring-1 ring-emerald-500/30'
-                            : 'bg-slate-950 border-slate-800'
-                        }`}
-                      >
-                        <span className="text-[9px] text-emerald-400 font-medium">SAĞLIK</span>
+                  {/* VKN / Vergi Dairesi / Adres Satırı */}
+                  <div className="flex flex-wrap items-stretch gap-2">
+                    {activeInvoice.taxNumber ? (
+                      <div className="inline-flex flex-wrap items-center gap-2 bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5">
+                        <span className="text-xs font-bold text-slate-400">VKN:</span>
                         <span
-                          className={`text-[11px] font-semibold font-mono my-0.5 ${
-                            hasHealth ? 'text-emerald-300 font-bold' : 'text-slate-400'
-                          }`}
+                          data-testid="invoice-vkn"
+                          className="font-mono text-sm sm:text-lg font-extrabold text-amber-300 tracking-wide select-text"
                         >
-                          {formatCurrency(healthVal)}
+                          {activeInvoice.taxNumber}
                         </span>
-                        <div className="flex gap-1">
-                          <CopyBadge text={healthVal} label="" className="scale-90" />
-                          <CopyBadge
-                            valueToCopy="SAĞLIK HİZMETİ"
-                            label="M"
-                            className="scale-90 bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Footer Açıklama & İşlem */}
-                    <div className="flex items-center justify-between border-t border-slate-800/80 pt-2 mt-1">
-                      <div className="text-[10px] text-slate-400 truncate max-w-[180px]">
-                        {inv.description || inv.address || '-'}
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <TerminalSmartCopyButton
-                          inv={inv}
-                          globalSettings={globalSettings}
+                        <CopyActionButton
+                          text={activeInvoice.taxNumber}
+                          label="VKN Kopyala"
+                          title="VKN Kopyala"
+                          className="min-h-[40px] sm:min-h-[44px] px-3 text-xs sm:text-sm"
                         />
-                        <button
-                          type="button"
-                          onClick={() => handleApprove(inv.id)}
-                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-xs font-semibold flex items-center gap-1 shadow-sm active:scale-95"
-                        >
-                          <CheckCircle className="w-3.5 h-3.5" />
-                          <span>Kestim (Onayla)</span>
-                        </button>
                       </div>
+                    ) : (
+                      <div
+                        data-testid="invoice-vkn-missing"
+                        className="inline-flex items-center gap-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 rounded-xl px-3.5 py-2 text-xs sm:text-sm font-bold min-h-[44px]"
+                      >
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>VKN Girilmemiş</span>
+                      </div>
+                    )}
+
+                    {activeInvoice.taxOffice && (
+                      <div className="inline-flex flex-wrap items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5">
+                        <span className="text-xs text-slate-400 font-semibold">V.D.:</span>
+                        <span className="text-xs sm:text-sm text-slate-200 font-semibold select-text">
+                          {activeInvoice.taxOffice}
+                        </span>
+                        <CopyActionButton
+                          text={activeInvoice.taxOffice}
+                          label="Kopyala"
+                          title="Vergi Dairesini Kopyala"
+                          className="min-h-[40px] px-2.5 text-xs"
+                        />
+                      </div>
+                    )}
+
+                    {activeInvoice.address && (
+                      <div className="inline-flex flex-wrap items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 max-w-full">
+                        <span className="text-xs sm:text-sm text-slate-300 break-words select-text max-w-[260px] sm:max-w-md lg:max-w-lg line-clamp-2">
+                          {activeInvoice.address}
+                        </span>
+                        <CopyActionButton
+                          text={activeInvoice.address}
+                          label="Adresi Kopyala"
+                          title="Adresi Kopyala"
+                          className="min-h-[40px] sm:min-h-[44px] px-3 text-xs sm:text-sm shrink-0"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 2. ORTA BÖLÜM: 3 DEV HİZMET KARTI */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 sm:gap-4 shrink-0 md:flex-1 md:min-h-[210px]">
+                  {/* UZMAN */}
+                  <div className="bg-slate-950/90 border border-blue-500/35 rounded-2xl p-3 sm:p-5 flex flex-col justify-between gap-3 shrink-0 md:shrink">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold tracking-wider text-blue-400 uppercase">
+                        <span className="w-2.5 h-2.5 rounded-full bg-blue-500" />
+                        <span>Uzman</span>
+                      </span>
+                      <span className="text-[11px] text-slate-500 font-semibold">KDV Hariç</span>
+                    </div>
+                    <div className="font-mono text-2xl sm:text-3xl xl:text-4xl font-black text-white tracking-tight text-center my-auto whitespace-nowrap select-text">
+                      {formatCurrency(activeShares.expertVal)}
+                    </div>
+                    <div className="flex flex-row md:flex-col lg:flex-row gap-2">
+                      <CopyActionButton
+                        text={activeShares.expertVal}
+                        label="Tutarı Kopyala"
+                        title="Uzman Tutarını (Sayı) Kopyala"
+                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm"
+                      />
+                      <CopyActionButton
+                        valueToCopy="İŞ GÜVENLİĞİ UZMANI HİZMET BEDELİ"
+                        label="Metni Kopyala"
+                        title="İş Güvenliği Uzmanı Metnini Kopyala"
+                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm bg-blue-600/20 hover:bg-blue-600/35 text-blue-200 border-blue-500/50"
+                      />
                     </div>
                   </div>
-                );
-              })}
 
-              {filteredPending.length === 0 && (
-                <div className="p-8 text-center text-slate-500 text-xs">
-                  Bekleyen fatura bulunamadı.
+                  {/* HEKİM */}
+                  <div className="bg-slate-950/90 border border-purple-500/35 rounded-2xl p-3 sm:p-5 flex flex-col justify-between gap-3 shrink-0 md:shrink">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold tracking-wider text-purple-400 uppercase">
+                        <span className="w-2.5 h-2.5 rounded-full bg-purple-500" />
+                        <span>Hekim</span>
+                      </span>
+                      <span className="text-[11px] text-slate-500 font-semibold">KDV Hariç</span>
+                    </div>
+                    <div className="font-mono text-2xl sm:text-3xl xl:text-4xl font-black text-white tracking-tight text-center my-auto whitespace-nowrap select-text">
+                      {formatCurrency(activeShares.doctorVal)}
+                    </div>
+                    <div className="flex flex-row md:flex-col lg:flex-row gap-2">
+                      <CopyActionButton
+                        text={activeShares.doctorVal}
+                        label="Tutarı Kopyala"
+                        title="Hekim Tutarını (Sayı) Kopyala"
+                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm"
+                      />
+                      <CopyActionButton
+                        valueToCopy="İŞYERİ HEKİMLİĞİ HİZMET BEDELİ"
+                        label="Metni Kopyala"
+                        title="İşyeri Hekimliği Metnini Kopyala"
+                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm bg-purple-600/20 hover:bg-purple-600/35 text-purple-200 border-purple-500/50"
+                      />
+                    </div>
+                  </div>
+
+                  {/* SAĞLIK */}
+                  <div
+                    className={`rounded-2xl p-3 sm:p-5 flex flex-col justify-between gap-3 border transition-all shrink-0 md:shrink ${
+                      activeShares.hasHealth
+                        ? 'bg-emerald-950/45 border-emerald-400/70 ring-2 ring-emerald-500/30 shadow-lg shadow-emerald-950/50'
+                        : 'bg-slate-950/90 border-slate-700/80'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold tracking-wider text-emerald-400 uppercase">
+                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+                        <span>Sağlık</span>
+                      </span>
+                      {activeShares.hasHealth && (
+                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/40">
+                          TETKİK VAR
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className={`font-mono text-2xl sm:text-3xl xl:text-4xl font-black tracking-tight text-center my-auto whitespace-nowrap select-text ${
+                        activeShares.hasHealth ? 'text-emerald-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {formatCurrency(activeShares.healthVal)}
+                    </div>
+                    <div className="flex flex-row md:flex-col lg:flex-row gap-2">
+                      <CopyActionButton
+                        text={activeShares.healthVal}
+                        label="Tutarı Kopyala"
+                        title="Sağlık Tutarını (Sayı) Kopyala"
+                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm"
+                      />
+                      <CopyActionButton
+                        valueToCopy="SAĞLIK HİZMETİ"
+                        label="Metni Kopyala"
+                        title="Sağlık Hizmeti Metnini Kopyala"
+                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 border-emerald-500/50"
+                      />
+                    </div>
+                  </div>
                 </div>
+
+                {/* 3. TOPLAM & AKILLI KOPYALAMA ŞERİDİ */}
+                <div className="shrink-0 bg-slate-950/90 border border-slate-700/80 rounded-2xl p-3 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="flex items-baseline justify-between lg:justify-start gap-3">
+                    <span className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-400">
+                      Toplam Tutar
+                    </span>
+                    <span className="font-mono text-2xl sm:text-3xl lg:text-4xl font-black text-white tracking-tight whitespace-nowrap select-text">
+                      {formatCurrency(activeInvoice.debt)}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <CopyActionButton
+                      text={activeInvoice.debt}
+                      label="Tutarı Kopyala"
+                      title="Toplam Tutarı (Sayı) Kopyala"
+                      className="flex-1 sm:flex-initial min-h-[46px] sm:min-h-[50px] px-4 text-xs sm:text-sm"
+                    />
+                    <CopyActionButton
+                      valueToCopy={numberToTurkishText(activeInvoice.debt)}
+                      label="Yazıyla Kopyala"
+                      title="Yazıyla Tutarı Kopyala"
+                      className="flex-1 sm:flex-initial min-h-[46px] sm:min-h-[50px] px-4 text-xs sm:text-sm"
+                    />
+                    <TerminalSmartCopyButton
+                      inv={activeInvoice}
+                      globalSettings={globalSettings}
+                      className="flex-1 sm:flex-initial min-h-[46px] sm:min-h-[50px] px-4 text-xs sm:text-sm"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. SABİT ALT NAVİGASYON VE ONAY ÇUBUĞU */}
+              <div className="shrink-0 bg-slate-900/95 border-t border-slate-800 px-3 sm:px-5 lg:px-6 py-2.5 sm:py-3.5 space-y-2">
+                {actionError && (
+                  <div className="p-2 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs font-bold text-center">
+                    {actionError}
+                  </div>
+                )}
+                <div className="grid grid-cols-12 gap-2 sm:gap-3">
+                  <button
+                    type="button"
+                    disabled={currentIndex === 0}
+                    onClick={() => setCurrentIndex(prev => Math.max(0, prev - 1))}
+                    className="col-span-3 min-h-[54px] sm:min-h-[62px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-600 text-slate-100 font-bold text-sm sm:text-base flex items-center justify-center gap-1.5 transition-all active:scale-[0.98]"
+                  >
+                    <ArrowLeft className="w-5 h-5 shrink-0" />
+                    <span>Önceki</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={approving}
+                    onClick={() => handleApprove(activeInvoice.id)}
+                    className="col-span-6 min-h-[54px] sm:min-h-[62px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 border border-emerald-400/60 text-white font-extrabold text-sm sm:text-lg flex items-center justify-center gap-2 shadow-lg shadow-emerald-900/40 transition-all active:scale-[0.98]"
+                  >
+                    <CheckCircle className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />
+                    <span>{approving ? 'ONAYLANIYOR...' : 'KESTİM (ONAYLA)'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={currentIndex >= filteredPending.length - 1}
+                    onClick={() => setCurrentIndex(prev => Math.min(filteredPending.length - 1, prev + 1))}
+                    className="col-span-3 min-h-[54px] sm:min-h-[62px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-600 text-slate-100 font-bold text-sm sm:text-base flex items-center justify-center gap-1.5 transition-all active:scale-[0.98]"
+                  >
+                    <span>Sonraki</span>
+                    <ArrowRight className="w-5 h-5 shrink-0" />
+                  </button>
+                </div>
+              </div>
+            </section>
+          ) : (
+            <div className="flex-1 w-full bg-slate-900 border border-slate-800 rounded-2xl flex flex-col items-center justify-center gap-3 p-6 text-center">
+              <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400">
+                <CheckCircle className="w-12 h-12" />
+              </div>
+              <h2 className="text-xl sm:text-2xl font-extrabold text-white">
+                {searchQuery || filterType !== 'ALL'
+                  ? 'Filtreye uygun bekleyen fatura bulunamadı.'
+                  : 'Harika! Tüm faturaları kestiniz.'}
+              </h2>
+              {(searchQuery || filterType !== 'ALL') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setFilterType('ALL');
+                    setCurrentIndex(0);
+                  }}
+                  className="min-h-[46px] px-5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-sm"
+                >
+                  Filtreleri Temizle
+                </button>
               )}
             </div>
-          </>
-        )}
+          )}
+        </main>
+      )}
 
-        {/* ======================================================== */}
-        {/* --- TAB 2: KESTİKLERİM / ONAYLANANLAR (HISTORY) --- */}
-        {/* ======================================================== */}
-        {activeTab === 'HISTORY' && (
-          <div className="flex-1 overflow-auto bg-slate-950/30">
-            <table className="w-full table-fixed text-left border-collapse text-xs">
-              <thead className="sticky top-0 bg-slate-900 z-10 border-b border-slate-800 shadow-sm">
-                <tr className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-                  <th className="py-2 px-3">Firma Bilgisi & VKN</th>
-                  <th className="py-2 px-2 text-right w-32">Kesilen Tutar</th>
-                  <th className="py-2 px-2 text-center w-24">Tip</th>
-                  <th className="py-2 px-2 text-center w-28">Durum</th>
-                  <th className="py-2 px-3 text-right w-28">İşlem</th>
+      {/* ======================================================== */}
+      {/* --- TAB 2: KESTİKLERİM / ONAYLANANLAR (HISTORY) --- */}
+      {/* ======================================================== */}
+      {activeTab === 'HISTORY' && (
+        <main className="flex-1 min-h-0 p-2 sm:p-4 overflow-hidden flex flex-col">
+          <div className="flex-1 bg-slate-900 border border-slate-800 rounded-2xl overflow-auto shadow-xl">
+            <table className="w-full table-fixed text-left border-collapse text-xs sm:text-sm">
+              <thead className="sticky top-0 bg-slate-950 z-10 border-b border-slate-800">
+                <tr className="text-[11px] uppercase tracking-wider text-slate-400 font-bold">
+                  <th className="py-3 px-3">Firma Bilgisi & VKN</th>
+                  <th className="py-3 px-2 text-right w-28 sm:w-36">Kesilen Tutar</th>
+                  <th className="py-3 px-2 text-center w-20 hidden sm:table-cell">Tip</th>
+                  <th className="py-3 px-3 text-right w-28">İşlem</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60">
+              <tbody className="divide-y divide-slate-800/70">
                 {filteredApproved.map(inv => (
                   <tr key={inv.id} className="hover:bg-slate-800/40 transition-colors">
-                    <td className="py-2 px-3">
-                      <div className="flex flex-col">
-                        <span className="font-semibold text-slate-100 text-xs truncate">{inv.firmName}</span>
-                        <div className="flex items-center gap-1 text-[10px] text-slate-400 mt-0.5">
-                          {inv.taxNumber && <span className="font-mono">VKN: {inv.taxNumber}</span>}
-                          {inv.description && <span className="text-slate-500 italic truncate max-w-[200px]">({inv.description})</span>}
+                    <td className="py-3 px-3">
+                      <div className="flex flex-col gap-0.5 min-w-0">
+                        <span className="font-bold text-slate-100 truncate select-text">{inv.firmName}</span>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                          {inv.taxNumber ? (
+                            <span className="font-mono text-amber-300/90">VKN: {inv.taxNumber}</span>
+                          ) : (
+                            <span className="text-amber-400/80">VKN Girilmemiş</span>
+                          )}
+                          {inv.description && (
+                            <span className="text-slate-500 italic truncate max-w-[220px]">({inv.description})</span>
+                          )}
                         </div>
                       </div>
                     </td>
-                    <td className="py-2 px-2 text-right">
-                      <span className="font-bold font-mono text-emerald-400 text-xs">
-                        {formatCurrency(inv.debt)}
-                      </span>
+                    <td className="py-3 px-2 text-right font-mono font-bold text-emerald-400">
+                      {formatCurrency(inv.debt)}
                     </td>
-                    <td className="py-2 px-2 text-center">
+                    <td className="py-3 px-2 text-center hidden sm:table-cell">
                       <InvoiceTypeBadge type={inv.invoiceType} />
                     </td>
-                    <td className="py-2 px-2 text-center">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                        <Check className="w-3 h-3" />
-                        <span>Kesildi</span>
-                      </span>
-                    </td>
-                    <td className="py-2 px-3 text-right">
+                    <td className="py-3 px-3 text-right">
                       <button
                         type="button"
                         onClick={() => handleUnapprove(inv.id)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 text-[11px] transition-colors"
+                        className="inline-flex items-center justify-center gap-1 min-h-[38px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition-colors"
                         title="Yanlışlıkla onayladıysanız bekleyenlere geri alın"
                       >
-                        <RotateCcw className="w-3 h-3 text-amber-400" />
+                        <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
                         <span>Geri Al</span>
                       </button>
                     </td>
@@ -1294,7 +1051,7 @@ export const CuttingPortal: React.FC = () => {
 
                 {filteredApproved.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="p-8 text-center text-slate-500 text-xs">
+                    <td colSpan={4} className="p-10 text-center text-slate-500 text-sm">
                       Henüz bu oturumda onaylanan / kesilen fatura yok.
                     </td>
                   </tr>
@@ -1302,8 +1059,8 @@ export const CuttingPortal: React.FC = () => {
               </tbody>
             </table>
           </div>
-        )}
-      </div>
+        </main>
+      )}
     </div>
   );
 };

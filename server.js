@@ -2569,6 +2569,21 @@ app.get('/api/batches/terminal/:code', async (req, res) => {
                 try {
                     const t = JSON.parse(txRow.data);
                     const firm = firmMap.get(t.firmId) || {};
+                    const parentFirm = firm.parentFirmId ? (firmMap.get(firm.parentFirmId) || null) : null;
+                    const resolvedTaxNumber =
+                        String(firm.taxNumber || '').trim() ||
+                        String(firm.tcNumber || '').trim() ||
+                        String(parentFirm?.taxNumber || '').trim() ||
+                        String(parentFirm?.tcNumber || '').trim() ||
+                        '';
+                    const resolvedTaxOffice =
+                        String(firm.taxOffice || '').trim() ||
+                        String(parentFirm?.taxOffice || '').trim() ||
+                        '';
+                    const resolvedAddress =
+                        String(firm.address || '').trim() ||
+                        String(parentFirm?.address || '').trim() ||
+                        '';
                     const isApproved = t.status === 'APPROVED';
                     if (isApproved) approvedCount++;
 
@@ -2576,14 +2591,15 @@ app.get('/api/batches/terminal/:code', async (req, res) => {
                         id: t.id,
                         firmId: t.firmId,
                         firmName: firm.name || 'Bilinmeyen Firma',
-                        taxNumber: firm.taxNumber || firm.tcNumber || firm.sgkNumber || '',
-                        taxOffice: firm.taxOffice || '',
-                        address: firm.address || '',
+                        taxNumber: resolvedTaxNumber,
+                        taxOffice: resolvedTaxOffice,
+                        address: resolvedAddress,
                         invoiceType: t.invoiceType || firm.defaultInvoiceType || 'E-Arşiv',
                         debt: Number(t.debt) || 0,
                         credit: Number(t.credit) || 0,
                         date: t.date,
                         description: t.description,
+                        category: t.category,
                         month: t.month,
                         year: t.year,
                         status: t.status || 'PENDING',
@@ -2591,9 +2607,10 @@ app.get('/api/batches/terminal/:code', async (req, res) => {
                         firm: {
                             id: firm.id,
                             name: firm.name,
-                            taxNumber: firm.taxNumber || firm.tcNumber || firm.sgkNumber || '',
-                            taxOffice: firm.taxOffice || '',
-                            address: firm.address || '',
+                            taxNumber: resolvedTaxNumber,
+                            tcNumber: String(firm.tcNumber || parentFirm?.tcNumber || '').trim(),
+                            taxOffice: resolvedTaxOffice,
+                            address: resolvedAddress,
                             defaultInvoiceType: firm.defaultInvoiceType,
                             expertPercentage: firm.expertPercentage,
                             doctorPercentage: firm.doctorPercentage,
