@@ -5183,22 +5183,88 @@ app.post('/api/firms/sync-passive', authenticateToken, async (req, res) => {
     }
 });
 
-// Tek Merkez Uzman & Hekim Listesi (Sevk / Tetkik Sisteminden Çek)
+// Tek Merkez Uzman & Hekim Listesi (1: Tetkik HTTP, 2: Tetkik global_data.json, 3: Fatura SQLite fallback)
 app.get('/api/personnel/from-tetkik', authenticateToken, async (req, res) => {
+    const cleanUniqueSorted = (arr) => {
+        const seen = new Set();
+        const out = [];
+        for (const item of arr) {
+            const val = typeof item === 'string'
+                ? item.trim()
+                : String(item?.name || item?.fullName || '').trim();
+            if (!val) continue;
+            const key = val.toLocaleLowerCase('tr-TR');
+            if (!seen.has(key)) {
+                seen.add(key);
+                out.push(val);
+            }
+        }
+        return out.sort((a, b) => a.localeCompare(b, 'tr'));
+    };
+
+    // 1. Birincil kaynak: Tetkik HTTP köprüsü (:4000)
     try {
         const tetkikUrl = process.env.TETKIK_API_URL || 'http://127.0.0.1:4000';
         const r = await fetch(`${tetkikUrl}/api/internal/personnel`, { signal: AbortSignal.timeout(4000) });
-        if (!r.ok) {
-            return res.json({ success: false, specialists: [], doctors: [] });
+        if (r.ok) {
+            const data = await r.json().catch(() => ({}));
+            const specialists = cleanUniqueSorted(Array.isArray(data.specialists) ? data.specialists : []);
+            const doctors = cleanUniqueSorted(Array.isArray(data.doctors) ? data.doctors : []);
+            if (specialists.length > 0 || doctors.length > 0) {
+                return res.json({ success: true, source: 'tetkik-http', specialists, doctors });
+            }
         }
-        const data = await r.json().catch(() => ({}));
-        res.json({
-            success: true,
-            specialists: Array.isArray(data.specialists) ? data.specialists : [],
-            doctors: Array.isArray(data.doctors) ? data.doctors : []
+    } catch (_) {}
+
+    // 2. Yedek kaynak: Tetkik global_data.json dosyası (:4000 kapalı olsa da çalışır)
+    try {
+        const candidatePaths = [
+            path.join(__dirname, 'osgb-tetkik-takip', 'global_data.json'),
+            path.join(__dirname, '..', 'osgb-tetkik-takip', 'global_data.json'),
+            'C:\\osgb-tetkik\\extracted\\osgb-tetkik-takip-sistemi-main\\global_data.json',
+            'C:\\osgb-tetkik\\app\\global_data.json',
+            'C:\\osgb-tetkik\\global_data.json'
+        ];
+        const foundPath = candidatePaths.find(p => {
+            try { return fs.existsSync(p); } catch (_) { return false; }
         });
+        if (foundPath) {
+            const raw = JSON.parse(fs.readFileSync(foundPath, 'utf8'));
+            const specList = [];
+            const docList = [];
+            if (Array.isArray(raw.appSettings?.specialists)) specList.push(...raw.appSettings.specialists);
+            if (Array.isArray(raw.appSettings?.doctors)) docList.push(...raw.appSettings.doctors);
+            if (Array.isArray(raw.companies)) {
+                for (const c of raw.companies) {
+                    if (c?.assignedSpecialist) specList.push(c.assignedSpecialist);
+                    if (c?.assignedDoctor) docList.push(c.assignedDoctor);
+                }
+            }
+            const specialists = cleanUniqueSorted(specList);
+            const doctors = cleanUniqueSorted(docList);
+            if (specialists.length > 0 || doctors.length > 0) {
+                return res.json({ success: true, source: 'tetkik-file', specialists, doctors });
+            }
+        }
+    } catch (_) {}
+
+    // 3. Son yedek kaynak: Fatura SQLite firms tablosu
+    try {
+        const rows = await db.all('SELECT data FROM firms');
+        const specList = [];
+        const docList = [];
+        for (const row of rows) {
+            try {
+                const f = JSON.parse(row.data);
+                if (f?.assignedSpecialist) specList.push(f.assignedSpecialist);
+                if (f?.assignedDoctor) docList.push(f.assignedDoctor);
+            } catch (_) {}
+        }
+        const specialists = cleanUniqueSorted(specList);
+        const doctors = cleanUniqueSorted(docList);
+        return res.json({ success: specialists.length > 0 || doctors.length > 0, source: 'fatura-db', specialists, doctors });
     } catch (err) {
-        res.json({ success: false, specialists: [], doctors: [] });
+        return res.json({ success: false, source: 'none', specialists: [], doctors: [] });
     }
 });
 
