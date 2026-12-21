@@ -95,6 +95,7 @@ const safeCopyToClipboard = async (text: string) => {
 interface CopyActionButtonProps {
   text?: string | number;
   label: string;
+  shortLabel?: string;
   copiedLabel?: string;
   title?: string;
   className?: string;
@@ -104,6 +105,7 @@ interface CopyActionButtonProps {
 const CopyActionButton: React.FC<CopyActionButtonProps> = ({
   text,
   label,
+  shortLabel,
   copiedLabel = 'Kopyalandı!',
   title,
   className = '',
@@ -128,14 +130,27 @@ const CopyActionButton: React.FC<CopyActionButtonProps> = ({
       type="button"
       onClick={handleCopy}
       title={copied ? 'Kopyalandı!' : (title || label)}
-      className={`inline-flex items-center justify-center gap-1.5 rounded-xl font-bold transition-all duration-150 select-none active:scale-[0.98] ${
+      className={`inline-flex items-center justify-center gap-1 sm:gap-1.5 rounded-lg sm:rounded-xl font-bold transition-all duration-150 select-none active:scale-[0.98] ${
         copied
           ? 'bg-emerald-600 text-white border border-emerald-400 shadow-md shadow-emerald-900/40'
           : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 hover:border-blue-400'
       } ${className}`}
     >
-      {copied ? <Check className="w-4 h-4 shrink-0" /> : <Copy className="w-4 h-4 shrink-0 opacity-85" />}
-      <span className="truncate">{copied ? copiedLabel : label}</span>
+      {copied ? (
+        <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+      ) : (
+        <Copy className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 opacity-85" />
+      )}
+      {copied ? (
+        <span className="truncate">{copiedLabel}</span>
+      ) : shortLabel ? (
+        <>
+          <span className="hidden sm:inline truncate">{label}</span>
+          <span className="sm:hidden truncate">{shortLabel}</span>
+        </>
+      ) : (
+        <span className="truncate">{label}</span>
+      )}
     </button>
   );
 };
@@ -267,8 +282,19 @@ const TerminalSmartCopyButton: React.FC<{
       } ${className}`}
       title={copied ? "Metin Kopyalandı!" : "Bakiyeyi ve Fatura Metnini Kopyala"}
     >
-      {copied ? <Check className="w-4 h-4 shrink-0" /> : <ClipboardCopy className="w-4 h-4 shrink-0" />}
-      <span className="truncate">{copied ? 'Kopyalandı!' : 'Bakiye / Metin Kopyala'}</span>
+      {copied ? (
+        <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+      ) : (
+        <ClipboardCopy className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+      )}
+      {copied ? (
+        <span className="truncate">Kopyalandı!</span>
+      ) : (
+        <>
+          <span className="hidden sm:inline truncate">Bakiye / Metin Kopyala</span>
+          <span className="sm:hidden truncate">Bakiye/Metin</span>
+        </>
+      )}
     </button>
   );
 };
@@ -579,82 +605,88 @@ export const CuttingPortal: React.FC = () => {
   return (
     <div className="h-[100dvh] w-full flex flex-col overflow-hidden bg-slate-950 text-slate-100">
       {/* --- KOMPAKT ÜST BAR --- */}
-      <header className="shrink-0 bg-slate-900/95 border-b border-slate-800 px-2 sm:px-4 py-2 shadow-lg">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <header className="shrink-0 bg-slate-900/95 border-b border-slate-800 px-2 sm:px-3 py-1.5 shadow-lg">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-1.5">
           {/* Sol: Operatör + İlerleme */}
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <div className="p-1.5 bg-blue-500/10 border border-blue-500/30 rounded-lg text-blue-400 shrink-0">
-              <Receipt className="w-4 h-4" />
-            </div>
-            <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 px-2.5 py-1 rounded-full text-xs shrink-0">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span className="text-slate-100 font-bold">{batchData.operatorName}</span>
-              <span className="text-blue-400 font-mono text-[11px] font-bold">({code})</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setBatchData(null);
-                  setCode('');
-                  setSearchParams({});
-                }}
-                className="text-slate-400 hover:text-white ml-1 text-[11px] underline"
-                title="Kodu Değiştir"
-              >
-                Değiştir
-              </button>
+          <div className="flex items-center justify-between lg:justify-start gap-1.5 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <div className="p-1 sm:p-1.5 bg-blue-500/10 border border-blue-500/30 rounded-lg text-blue-400 shrink-0">
+                <Receipt className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+              </div>
+              <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-800 px-2 py-0.5 sm:py-1 rounded-full text-[11px] sm:text-xs min-w-0">
+                <span className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                <span className="text-slate-100 font-bold truncate max-w-[95px] sm:max-w-none">{batchData.operatorName}</span>
+                <span className="text-blue-400 font-mono text-[10px] sm:text-[11px] font-bold shrink-0">({code})</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBatchData(null);
+                    setCode('');
+                    setSearchParams({});
+                  }}
+                  className="text-slate-400 hover:text-white ml-0.5 text-[10px] sm:text-[11px] underline shrink-0"
+                  title="Kodu Değiştir"
+                >
+                  Değiştir
+                </button>
+              </div>
             </div>
 
-            <div className="flex items-center gap-2 bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800 text-xs shrink-0">
-              <div className="w-16 sm:w-24 bg-slate-800 h-2 rounded-full overflow-hidden">
+            <div
+              data-testid="header-progress"
+              className="flex items-center gap-1.5 bg-slate-950 px-2 py-0.5 sm:py-1 rounded-lg border border-slate-800 text-[11px] sm:text-xs shrink-0"
+            >
+              <div className="w-10 sm:w-20 bg-slate-800 h-1.5 sm:h-2 rounded-full overflow-hidden">
                 <div
                   className="bg-emerald-500 h-full transition-all duration-300 rounded-full"
                   style={{ width: `${progressPercent}%` }}
                 />
               </div>
-              <span className="font-mono text-[11px] font-bold text-emerald-400">
+              <span className="font-mono text-[10px] sm:text-[11px] font-bold text-emerald-400 whitespace-nowrap">
                 {batchData.approvedCount}/{batchData.totalCount} (%{progressPercent})
               </span>
             </div>
           </div>
 
           {/* Sağ: Sekmeler, Filtre, Arama */}
-          <div className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-initial justify-end">
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 min-w-0">
             <div className="flex bg-slate-950 p-0.5 rounded-lg border border-slate-800 shrink-0">
               <button
                 type="button"
                 onClick={() => setActiveTab('PENDING')}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold transition-all ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] sm:text-xs font-bold transition-all whitespace-nowrap ${
                   activeTab === 'PENDING'
                     ? 'bg-blue-600 text-white shadow-sm'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Receipt className="w-3.5 h-3.5" />
+                <Receipt className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                 <span>Bekleyen ({pendingInvoices.length})</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('HISTORY')}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold transition-all ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] sm:text-xs font-bold transition-all whitespace-nowrap ${
                   activeTab === 'HISTORY'
                     ? 'bg-blue-600 text-white shadow-sm'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <History className="w-3.5 h-3.5" />
+                <History className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                 <span>Kestiklerim ({approvedInvoices.length})</span>
               </button>
             </div>
 
             <div className="relative shrink-0">
-              <Filter className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500 pointer-events-none" />
+              <Filter className="absolute left-2 top-1/2 -translate-y-1/2 w-3 h-3 sm:w-3.5 sm:h-3.5 text-slate-500 pointer-events-none" />
               <select
+                data-testid="header-filter-select"
                 value={filterType}
                 onChange={e => {
                   setFilterType(e.target.value as any);
                   setCurrentIndex(0);
                 }}
-                className="bg-slate-950 border border-slate-700 text-slate-200 text-xs rounded-lg pl-7 pr-2 py-1.5 outline-none cursor-pointer hover:border-blue-500 transition-colors"
+                className="bg-slate-950 border border-slate-700 text-slate-200 text-[11px] sm:text-xs rounded-lg pl-6 pr-1.5 py-1 outline-none cursor-pointer hover:border-blue-500 transition-colors"
               >
                 <option value="ALL">Tümü</option>
                 <option value={InvoiceType.E_FATURA}>E-Fatura</option>
@@ -662,8 +694,8 @@ export const CuttingPortal: React.FC = () => {
               </select>
             </div>
 
-            <div className="relative flex-1 min-w-[140px] sm:w-48">
-              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-500 pointer-events-none" />
+            <div className="relative flex-1 min-w-[110px] sm:w-44">
+              <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3 h-3 sm:w-3.5 sm:h-3.5 text-slate-500 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
@@ -672,7 +704,7 @@ export const CuttingPortal: React.FC = () => {
                   setCurrentIndex(0);
                 }}
                 placeholder="Firma / VKN ara..."
-                className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-7 pr-7 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-blue-500 transition-colors"
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-6 pr-6 py-1 text-[11px] sm:text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-blue-500 transition-colors"
               />
               {searchQuery && (
                 <button
@@ -681,7 +713,7 @@ export const CuttingPortal: React.FC = () => {
                     setSearchQuery('');
                     setCurrentIndex(0);
                   }}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
                   title="Temizle"
                 >
                   <XCircle className="w-3.5 h-3.5" />
@@ -696,253 +728,275 @@ export const CuttingPortal: React.FC = () => {
       {/* --- TAB 1: TEK TEK TAM EKRAN FATURA KESİM KOKPİTİ --- */}
       {/* ======================================================== */}
       {activeTab === 'PENDING' && (
-        <main className="flex-1 min-h-0 w-full flex flex-col p-2 sm:p-4 overflow-hidden">
+        <main className="flex-1 min-h-0 w-full flex flex-col p-1.5 sm:p-3 overflow-hidden">
           {activeInvoice && activeShares ? (
             <section
               key={activeInvoice.id}
               data-testid="active-invoice-card"
-              className="flex-1 min-h-0 w-full bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+              className="flex-1 min-h-0 w-full bg-slate-900 border border-slate-700/80 rounded-xl sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden"
             >
-              {/* KAYDIRILABİLİR ANA İÇERİK (Asla alt barın üstüne taşmaz) */}
-              <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 lg:p-6 flex flex-col gap-3 sm:gap-4">
+              {/* ANA İÇERİK (Tüm pencere boyutlarında tek ekrana sığar) */}
+              <div className="flex-1 min-h-0 overflow-y-auto p-2 sm:p-3 lg:p-5 flex flex-col gap-1.5 sm:gap-2.5 lg:gap-3">
                 {/* 1. ÜST SATIR: Sayaç + Fatura Tipi + Firma Adı + Kopyala */}
-                <div className="shrink-0 space-y-2.5 sm:space-y-3 border-b border-slate-800 pb-3 sm:pb-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                <div className="shrink-0 space-y-1.5 sm:space-y-2 border-b border-slate-800 pb-2 sm:pb-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                       <span
                         data-testid="invoice-counter"
-                        className="inline-flex items-center px-3 py-1.5 rounded-xl bg-blue-600/20 text-blue-300 border border-blue-500/40 font-mono text-sm sm:text-base font-extrabold"
+                        className="inline-flex items-center px-2 py-0.5 sm:px-3 sm:py-1 rounded-lg sm:rounded-xl bg-blue-600/20 text-blue-300 border border-blue-500/40 font-mono text-xs sm:text-sm font-extrabold whitespace-nowrap"
                       >
                         {currentIndex + 1} / {filteredPending.length}
                       </span>
-                      <InvoiceTypeBadge type={activeInvoice.invoiceType} large />
+                      <InvoiceTypeBadge type={activeInvoice.invoiceType} />
                     </div>
                     {activeInvoice.description && (
-                      <span className="text-xs sm:text-sm text-slate-300 italic bg-slate-950/70 border border-slate-800 px-3 py-1 rounded-xl max-w-full truncate">
+                      <span className="hidden md:inline-flex text-xs text-slate-300 italic bg-slate-950/70 border border-slate-800 px-2.5 py-0.5 rounded-lg max-w-[320px] truncate">
                         {activeInvoice.description}
                       </span>
                     )}
                   </div>
 
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
-                    <h1 className="text-lg sm:text-2xl lg:text-3xl font-extrabold text-white leading-tight break-words select-text flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <h1 className="text-[clamp(0.95rem,2.1vw,1.75rem)] font-extrabold text-white leading-tight line-clamp-2 sm:line-clamp-1 select-text flex-1 min-w-0">
                       {activeInvoice.firmName}
                     </h1>
                     <CopyActionButton
                       text={activeInvoice.firmName}
                       label="Firma Adını Kopyala"
+                      shortLabel="Firma"
                       title="Firma Adını Kopyala"
-                      className="min-h-[44px] sm:min-h-[48px] px-4 text-xs sm:text-sm shrink-0"
+                      className="min-h-[32px] sm:min-h-[36px] lg:min-h-[42px] px-2.5 sm:px-3.5 text-xs sm:text-sm shrink-0"
                     />
                   </div>
 
                   {/* VKN / Vergi Dairesi / Adres Satırı */}
-                  <div className="flex flex-wrap items-stretch gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                     {activeInvoice.taxNumber ? (
-                      <div className="inline-flex flex-wrap items-center gap-2 bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5">
-                        <span className="text-xs font-bold text-slate-400">VKN:</span>
+                      <div className="inline-flex items-center gap-1.5 bg-slate-950 border border-slate-700 rounded-lg sm:rounded-xl px-2 py-0.5 sm:py-1">
+                        <span className="text-[11px] sm:text-xs font-bold text-slate-400">VKN:</span>
                         <span
                           data-testid="invoice-vkn"
-                          className="font-mono text-sm sm:text-lg font-extrabold text-amber-300 tracking-wide select-text"
+                          className="font-mono text-xs sm:text-sm lg:text-base font-extrabold text-amber-300 tracking-wide select-text whitespace-nowrap"
                         >
                           {activeInvoice.taxNumber}
                         </span>
                         <CopyActionButton
                           text={activeInvoice.taxNumber}
                           label="VKN Kopyala"
+                          shortLabel="VKN"
                           title="VKN Kopyala"
-                          className="min-h-[40px] sm:min-h-[44px] px-3 text-xs sm:text-sm"
+                          className="min-h-[28px] sm:min-h-[30px] lg:min-h-[36px] px-2 sm:px-2.5 text-[11px] sm:text-xs"
                         />
                       </div>
                     ) : (
                       <div
                         data-testid="invoice-vkn-missing"
-                        className="inline-flex items-center gap-2 bg-amber-500/15 border border-amber-500/40 text-amber-300 rounded-xl px-3.5 py-2 text-xs sm:text-sm font-bold min-h-[44px]"
+                        className="inline-flex items-center gap-1.5 bg-amber-500/15 border border-amber-500/40 text-amber-300 rounded-lg sm:rounded-xl px-2.5 py-0.5 sm:py-1 text-xs font-bold min-h-[28px] sm:min-h-[30px] lg:min-h-[36px]"
                       >
-                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <AlertTriangle className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                         <span>VKN Girilmemiş</span>
                       </div>
                     )}
 
                     {activeInvoice.taxOffice && (
-                      <div className="inline-flex flex-wrap items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5">
-                        <span className="text-xs text-slate-400 font-semibold">V.D.:</span>
-                        <span className="text-xs sm:text-sm text-slate-200 font-semibold select-text">
+                      <div className="inline-flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg sm:rounded-xl px-2 py-0.5 sm:py-1 max-w-full">
+                        <span className="text-[11px] sm:text-xs text-slate-400 font-semibold shrink-0">V.D.:</span>
+                        <span className="text-[11px] sm:text-xs text-slate-200 font-semibold select-text truncate max-w-[120px] md:max-w-[200px]">
                           {activeInvoice.taxOffice}
                         </span>
                         <CopyActionButton
                           text={activeInvoice.taxOffice}
                           label="Kopyala"
+                          shortLabel="V.D."
                           title="Vergi Dairesini Kopyala"
-                          className="min-h-[40px] px-2.5 text-xs"
+                          className="min-h-[28px] sm:min-h-[30px] lg:min-h-[36px] px-2 text-[11px] sm:text-xs shrink-0"
                         />
                       </div>
                     )}
 
                     {activeInvoice.address && (
-                      <div className="inline-flex flex-wrap items-center gap-2 bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 max-w-full">
-                        <span className="text-xs sm:text-sm text-slate-300 break-words select-text max-w-[260px] sm:max-w-md lg:max-w-lg line-clamp-2">
+                      <div className="inline-flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg sm:rounded-xl px-2 py-0.5 sm:py-1 max-w-full">
+                        <span className="text-[11px] sm:text-xs text-slate-300 select-text truncate max-w-[140px] sm:max-w-[260px] lg:max-w-[380px]">
                           {activeInvoice.address}
                         </span>
                         <CopyActionButton
                           text={activeInvoice.address}
                           label="Adresi Kopyala"
+                          shortLabel="Adres"
                           title="Adresi Kopyala"
-                          className="min-h-[40px] sm:min-h-[44px] px-3 text-xs sm:text-sm shrink-0"
+                          className="min-h-[28px] sm:min-h-[30px] lg:min-h-[36px] px-2 text-[11px] sm:text-xs shrink-0"
                         />
                       </div>
                     )}
                   </div>
                 </div>
 
-                {/* 2. ORTA BÖLÜM: 3 DEV HİZMET KARTI */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 sm:gap-4 shrink-0 md:flex-1 md:min-h-[210px]">
+                {/* 2. ORTA BÖLÜM: 3 HİZMET KARTI (Her boyutta yan yana) */}
+                <div
+                  data-testid="service-cards-grid"
+                  className="grid grid-cols-3 gap-1.5 sm:gap-2.5 lg:gap-3 flex-1 min-h-0"
+                >
                   {/* UZMAN */}
-                  <div className="bg-slate-950/90 border border-blue-500/35 rounded-2xl p-3 sm:p-5 flex flex-col justify-between gap-3 shrink-0 md:shrink">
-                    <div className="flex items-center justify-between">
-                      <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold tracking-wider text-blue-400 uppercase">
-                        <span className="w-2.5 h-2.5 rounded-full bg-blue-500" />
+                  <div className="bg-slate-950/90 border border-blue-500/35 rounded-xl sm:rounded-2xl p-2 sm:p-2.5 lg:p-4 flex flex-col justify-between gap-1 sm:gap-1.5 lg:gap-2.5 min-h-0 min-w-0 overflow-hidden">
+                    <div className="flex items-center justify-between gap-1 shrink-0">
+                      <span className="inline-flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-sm font-extrabold tracking-wider text-blue-400 uppercase truncate">
+                        <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-blue-500 shrink-0" />
                         <span>Uzman</span>
                       </span>
-                      <span className="text-[11px] text-slate-500 font-semibold">KDV Hariç</span>
+                      <span className="hidden md:inline-flex text-[10px] sm:text-[11px] text-slate-500 font-semibold whitespace-nowrap">
+                        KDV Hariç
+                      </span>
                     </div>
-                    <div className="font-mono text-2xl sm:text-3xl xl:text-4xl font-black text-white tracking-tight text-center my-auto whitespace-nowrap select-text">
+                    <div className="font-mono tabular-nums text-[clamp(0.82rem,2.3vw,2.25rem)] font-black text-white tracking-tight text-center my-auto whitespace-nowrap select-text">
                       {formatCurrency(activeShares.expertVal)}
                     </div>
-                    <div className="flex flex-row md:flex-col lg:flex-row gap-2">
+                    <div className="flex flex-col lg:flex-row gap-1.5 sm:gap-2 shrink-0">
                       <CopyActionButton
                         text={activeShares.expertVal}
                         label="Tutarı Kopyala"
+                        shortLabel="Tutar"
                         title="Uzman Tutarını (Sayı) Kopyala"
-                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm"
+                        className="w-full lg:flex-1 min-h-[32px] sm:min-h-[34px] lg:min-h-[48px] px-1.5 sm:px-3 text-[11px] sm:text-xs lg:text-sm"
                       />
                       <CopyActionButton
                         valueToCopy="İŞ GÜVENLİĞİ UZMANI HİZMET BEDELİ"
                         label="Metni Kopyala"
+                        shortLabel="Metin"
                         title="İş Güvenliği Uzmanı Metnini Kopyala"
-                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm bg-blue-600/20 hover:bg-blue-600/35 text-blue-200 border-blue-500/50"
+                        className="w-full lg:flex-1 min-h-[32px] sm:min-h-[34px] lg:min-h-[48px] px-1.5 sm:px-3 text-[11px] sm:text-xs lg:text-sm bg-blue-600/20 hover:bg-blue-600/35 text-blue-200 border-blue-500/50"
                       />
                     </div>
                   </div>
 
                   {/* HEKİM */}
-                  <div className="bg-slate-950/90 border border-purple-500/35 rounded-2xl p-3 sm:p-5 flex flex-col justify-between gap-3 shrink-0 md:shrink">
-                    <div className="flex items-center justify-between">
-                      <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold tracking-wider text-purple-400 uppercase">
-                        <span className="w-2.5 h-2.5 rounded-full bg-purple-500" />
+                  <div className="bg-slate-950/90 border border-purple-500/35 rounded-xl sm:rounded-2xl p-2 sm:p-2.5 lg:p-4 flex flex-col justify-between gap-1 sm:gap-1.5 lg:gap-2.5 min-h-0 min-w-0 overflow-hidden">
+                    <div className="flex items-center justify-between gap-1 shrink-0">
+                      <span className="inline-flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-sm font-extrabold tracking-wider text-purple-400 uppercase truncate">
+                        <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-purple-500 shrink-0" />
                         <span>Hekim</span>
                       </span>
-                      <span className="text-[11px] text-slate-500 font-semibold">KDV Hariç</span>
+                      <span className="hidden md:inline-flex text-[10px] sm:text-[11px] text-slate-500 font-semibold whitespace-nowrap">
+                        KDV Hariç
+                      </span>
                     </div>
-                    <div className="font-mono text-2xl sm:text-3xl xl:text-4xl font-black text-white tracking-tight text-center my-auto whitespace-nowrap select-text">
+                    <div className="font-mono tabular-nums text-[clamp(0.82rem,2.3vw,2.25rem)] font-black text-white tracking-tight text-center my-auto whitespace-nowrap select-text">
                       {formatCurrency(activeShares.doctorVal)}
                     </div>
-                    <div className="flex flex-row md:flex-col lg:flex-row gap-2">
+                    <div className="flex flex-col lg:flex-row gap-1.5 sm:gap-2 shrink-0">
                       <CopyActionButton
                         text={activeShares.doctorVal}
                         label="Tutarı Kopyala"
+                        shortLabel="Tutar"
                         title="Hekim Tutarını (Sayı) Kopyala"
-                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm"
+                        className="w-full lg:flex-1 min-h-[32px] sm:min-h-[34px] lg:min-h-[48px] px-1.5 sm:px-3 text-[11px] sm:text-xs lg:text-sm"
                       />
                       <CopyActionButton
                         valueToCopy="İŞYERİ HEKİMLİĞİ HİZMET BEDELİ"
                         label="Metni Kopyala"
+                        shortLabel="Metin"
                         title="İşyeri Hekimliği Metnini Kopyala"
-                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm bg-purple-600/20 hover:bg-purple-600/35 text-purple-200 border-purple-500/50"
+                        className="w-full lg:flex-1 min-h-[32px] sm:min-h-[34px] lg:min-h-[48px] px-1.5 sm:px-3 text-[11px] sm:text-xs lg:text-sm bg-purple-600/20 hover:bg-purple-600/35 text-purple-200 border-purple-500/50"
                       />
                     </div>
                   </div>
 
                   {/* SAĞLIK */}
                   <div
-                    className={`rounded-2xl p-3 sm:p-5 flex flex-col justify-between gap-3 border transition-all shrink-0 md:shrink ${
+                    className={`rounded-xl sm:rounded-2xl p-2 sm:p-2.5 lg:p-4 flex flex-col justify-between gap-1 sm:gap-1.5 lg:gap-2.5 border transition-all min-h-0 min-w-0 overflow-hidden ${
                       activeShares.hasHealth
-                        ? 'bg-emerald-950/45 border-emerald-400/70 ring-2 ring-emerald-500/30 shadow-lg shadow-emerald-950/50'
+                        ? 'bg-emerald-950/45 border-emerald-400/70 ring-1 sm:ring-2 ring-emerald-500/30 shadow-lg shadow-emerald-950/50'
                         : 'bg-slate-950/90 border-slate-700/80'
                     }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="inline-flex items-center gap-2 text-xs sm:text-sm font-extrabold tracking-wider text-emerald-400 uppercase">
-                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+                    <div className="flex items-center justify-between gap-1 shrink-0">
+                      <span className="inline-flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-sm font-extrabold tracking-wider text-emerald-400 uppercase truncate">
+                        <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-emerald-500 shrink-0" />
                         <span>Sağlık</span>
                       </span>
                       {activeShares.hasHealth && (
-                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/40">
+                        <span className="hidden md:inline-flex text-[10px] sm:text-[11px] font-bold px-1.5 sm:px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 whitespace-nowrap">
                           TETKİK VAR
                         </span>
                       )}
                     </div>
                     <div
-                      className={`font-mono text-2xl sm:text-3xl xl:text-4xl font-black tracking-tight text-center my-auto whitespace-nowrap select-text ${
+                      className={`font-mono tabular-nums text-[clamp(0.82rem,2.3vw,2.25rem)] font-black tracking-tight text-center my-auto whitespace-nowrap select-text ${
                         activeShares.hasHealth ? 'text-emerald-300' : 'text-slate-400'
                       }`}
                     >
                       {formatCurrency(activeShares.healthVal)}
                     </div>
-                    <div className="flex flex-row md:flex-col lg:flex-row gap-2">
+                    <div className="flex flex-col lg:flex-row gap-1.5 sm:gap-2 shrink-0">
                       <CopyActionButton
                         text={activeShares.healthVal}
                         label="Tutarı Kopyala"
+                        shortLabel="Tutar"
                         title="Sağlık Tutarını (Sayı) Kopyala"
-                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm"
+                        className="w-full lg:flex-1 min-h-[32px] sm:min-h-[34px] lg:min-h-[48px] px-1.5 sm:px-3 text-[11px] sm:text-xs lg:text-sm"
                       />
                       <CopyActionButton
                         valueToCopy="SAĞLIK HİZMETİ"
                         label="Metni Kopyala"
+                        shortLabel="Metin"
                         title="Sağlık Hizmeti Metnini Kopyala"
-                        className="flex-1 min-h-[46px] sm:min-h-[52px] px-3 text-xs sm:text-sm bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 border-emerald-500/50"
+                        className="w-full lg:flex-1 min-h-[32px] sm:min-h-[34px] lg:min-h-[48px] px-1.5 sm:px-3 text-[11px] sm:text-xs lg:text-sm bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 border-emerald-500/50"
                       />
                     </div>
                   </div>
                 </div>
 
                 {/* 3. TOPLAM & AKILLI KOPYALAMA ŞERİDİ */}
-                <div className="shrink-0 bg-slate-950/90 border border-slate-700/80 rounded-2xl p-3 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                  <div className="flex items-baseline justify-between lg:justify-start gap-3">
-                    <span className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-400">
-                      Toplam Tutar
+                <div
+                  data-testid="total-strip"
+                  className="shrink-0 bg-slate-950/90 border border-slate-700/80 rounded-xl sm:rounded-2xl px-2.5 py-2 sm:px-4 sm:py-3 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="flex items-baseline gap-2 sm:gap-3">
+                    <span className="text-[11px] sm:text-sm font-bold uppercase tracking-wider text-slate-400 whitespace-nowrap">
+                      Toplam
                     </span>
-                    <span className="font-mono text-2xl sm:text-3xl lg:text-4xl font-black text-white tracking-tight whitespace-nowrap select-text">
+                    <span className="font-mono tabular-nums text-[clamp(1.05rem,2.6vw,2.1rem)] font-black text-white tracking-tight whitespace-nowrap select-text">
                       {formatCurrency(activeInvoice.debt)}
                     </span>
                   </div>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex items-center gap-1.5 sm:gap-2 flex-1 sm:flex-initial justify-end">
                     <CopyActionButton
                       text={activeInvoice.debt}
                       label="Tutarı Kopyala"
+                      shortLabel="Tutar"
                       title="Toplam Tutarı (Sayı) Kopyala"
-                      className="flex-1 sm:flex-initial min-h-[46px] sm:min-h-[50px] px-4 text-xs sm:text-sm"
+                      className="flex-1 sm:flex-initial min-h-[36px] sm:min-h-[44px] px-2.5 sm:px-3.5 text-[11px] sm:text-xs lg:text-sm"
                     />
                     <CopyActionButton
                       valueToCopy={numberToTurkishText(activeInvoice.debt)}
                       label="Yazıyla Kopyala"
+                      shortLabel="Yazıyla"
                       title="Yazıyla Tutarı Kopyala"
-                      className="flex-1 sm:flex-initial min-h-[46px] sm:min-h-[50px] px-4 text-xs sm:text-sm"
+                      className="flex-1 sm:flex-initial min-h-[36px] sm:min-h-[44px] px-2.5 sm:px-3.5 text-[11px] sm:text-xs lg:text-sm"
                     />
                     <TerminalSmartCopyButton
                       inv={activeInvoice}
                       globalSettings={globalSettings}
-                      className="flex-1 sm:flex-initial min-h-[46px] sm:min-h-[50px] px-4 text-xs sm:text-sm"
+                      className="flex-1 sm:flex-initial min-h-[36px] sm:min-h-[44px] px-2.5 sm:px-3.5 text-[11px] sm:text-xs lg:text-sm"
                     />
                   </div>
                 </div>
               </div>
 
               {/* 4. SABİT ALT NAVİGASYON VE ONAY ÇUBUĞU */}
-              <div className="shrink-0 bg-slate-900/95 border-t border-slate-800 px-3 sm:px-5 lg:px-6 py-2.5 sm:py-3.5 space-y-2">
+              <div className="shrink-0 bg-slate-900/95 border-t border-slate-800 px-2 sm:px-4 lg:px-5 py-2 sm:py-3 space-y-1.5">
                 {actionError && (
                   <div className="p-2 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs font-bold text-center">
                     {actionError}
                   </div>
                 )}
-                <div className="grid grid-cols-12 gap-2 sm:gap-3">
+                <div className="grid grid-cols-12 gap-1.5 sm:gap-3">
                   <button
                     type="button"
                     disabled={currentIndex === 0}
                     onClick={() => setCurrentIndex(prev => Math.max(0, prev - 1))}
-                    className="col-span-3 min-h-[54px] sm:min-h-[62px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-600 text-slate-100 font-bold text-sm sm:text-base flex items-center justify-center gap-1.5 transition-all active:scale-[0.98]"
+                    className="col-span-3 min-h-[46px] sm:min-h-[54px] lg:min-h-[60px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-600 text-slate-100 font-bold text-xs sm:text-sm lg:text-base flex items-center justify-center gap-1 sm:gap-1.5 transition-all active:scale-[0.98]"
                   >
-                    <ArrowLeft className="w-5 h-5 shrink-0" />
+                    <ArrowLeft className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
                     <span>Önceki</span>
                   </button>
 
@@ -950,9 +1004,9 @@ export const CuttingPortal: React.FC = () => {
                     type="button"
                     disabled={approving}
                     onClick={() => handleApprove(activeInvoice.id)}
-                    className="col-span-6 min-h-[54px] sm:min-h-[62px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 border border-emerald-400/60 text-white font-extrabold text-sm sm:text-lg flex items-center justify-center gap-2 shadow-lg shadow-emerald-900/40 transition-all active:scale-[0.98]"
+                    className="col-span-6 min-h-[46px] sm:min-h-[54px] lg:min-h-[60px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 border border-emerald-400/60 text-white font-extrabold text-xs sm:text-base lg:text-lg flex items-center justify-center gap-1.5 sm:gap-2 shadow-lg shadow-emerald-900/40 transition-all active:scale-[0.98]"
                   >
-                    <CheckCircle className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />
+                    <CheckCircle className="w-4 h-4 sm:w-5 sm:h-5 lg:w-6 lg:h-6 shrink-0" />
                     <span>{approving ? 'ONAYLANIYOR...' : 'KESTİM (ONAYLA)'}</span>
                   </button>
 
@@ -960,10 +1014,10 @@ export const CuttingPortal: React.FC = () => {
                     type="button"
                     disabled={currentIndex >= filteredPending.length - 1}
                     onClick={() => setCurrentIndex(prev => Math.min(filteredPending.length - 1, prev + 1))}
-                    className="col-span-3 min-h-[54px] sm:min-h-[62px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-600 text-slate-100 font-bold text-sm sm:text-base flex items-center justify-center gap-1.5 transition-all active:scale-[0.98]"
+                    className="col-span-3 min-h-[46px] sm:min-h-[54px] lg:min-h-[60px] rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-slate-600 text-slate-100 font-bold text-xs sm:text-sm lg:text-base flex items-center justify-center gap-1 sm:gap-1.5 transition-all active:scale-[0.98]"
                   >
                     <span>Sonraki</span>
-                    <ArrowRight className="w-5 h-5 shrink-0" />
+                    <ArrowRight className="w-4 h-4 sm:w-5 sm:h-5 shrink-0" />
                   </button>
                 </div>
               </div>
