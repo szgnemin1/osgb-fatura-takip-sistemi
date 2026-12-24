@@ -1367,7 +1367,7 @@ export const db = {
     return data;
   },
 
-  runAutopilotCheckNow: async (force: boolean = false): Promise<{ success: boolean; message?: string; results?: any }> => {
+  runAutopilotCheckNow: async (force: boolean = false): Promise<{ success: boolean; skipped?: boolean; autopilotActive?: boolean; message?: string; results?: any }> => {
     const res = await fetchWithAuth('/api/reconciliation/autopilot-run-check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1375,6 +1375,17 @@ export const db = {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Otopilot kontrolü çalıştırılamadı.');
+    return data;
+  },
+
+  toggleAutopilot: async (enabled: boolean): Promise<{ success: boolean; autopilotActive: boolean; message?: string }> => {
+    const res = await fetchWithAuth('/api/reconciliation/autopilot-toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Otomatik gönderim durumu değiştirilemedi.');
     return data;
   }
 };

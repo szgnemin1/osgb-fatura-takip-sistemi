@@ -7585,10 +7585,33 @@ app.get('/api/reconciliation/schedules', authenticateToken, (req, res) => {
 // 4 Çeyrek Dönem Takvimine (8-17-24-28 Nisan/Temmuz/Ekim, 10-19-25-29 Ocak) göre
 // tam otomatik ilk gönderim ve hatırlatmaları yönetir.
 // Gönderim öncesinde bağlantı sorunu (WhatsApp/SMTP) varsa yetkililere Telegram'dan bildirim iletir.
+// Otomatik gönderim (Otopilot) açık/kapalı ayarı
+async function isReconciliationAutopilotEnabled() {
+    if (!db) return true;
+    try {
+        const settingsRow = await db.get("SELECT data FROM global_settings WHERE id = 1");
+        if (!settingsRow?.data) return true;
+        const parsed = JSON.parse(settingsRow.data);
+        return parsed.reconciliationAutopilotEnabled !== false;
+    } catch (_) {
+        return true;
+    }
+}
+
 async function runReconciliationAutopilot(forceCheck = false) {
     if (!db) return { success: false, reason: 'Veritabanı hazır değil.' };
 
     try {
+        const autopilotEnabled = await isReconciliationAutopilotEnabled();
+        if (!autopilotEnabled) {
+            return {
+                success: true,
+                skipped: true,
+                autopilotActive: false,
+                message: 'Otomatik gönderim (Otopilot) kapalı durumda. Çalıştırmak için önce devreye alın.'
+            };
+        }
+
         const nowTR = new Date(new Date().toLocaleString("en-US", { timeZone: "Europe/Istanbul" }));
         const todayStr = nowTR.toISOString().slice(0, 10);
         const currentYear = nowTR.getFullYear();
@@ -7787,8 +7810,10 @@ app.get('/api/reconciliation/autopilot-status', authenticateToken, async (req, r
             "SELECT * FROM reconciliation_automation_logs ORDER BY id DESC LIMIT 15"
         );
 
+        const autopilotEnabled = await isReconciliationAutopilotEnabled();
+
         res.json({
-            autopilotActive: true,
+            autopilotActive: autopilotEnabled,
             today: todayStr,
             connections: {
                 whatsapp: {
@@ -7813,6 +7838,33 @@ app.get('/api/reconciliation/autopilot-status', authenticateToken, async (req, r
     } catch (e) {
         console.error('Otopilot durum hatası:', e);
         res.status(500).json({ error: 'Otopilot durumu alınamadı: ' + e.message });
+    }
+});
+
+// Otopilot Otomatik Gönderimi İptal Et / Devreye Al
+app.post('/api/reconciliation/autopilot-toggle', authenticateToken, requireAdmin, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const nextEnabled = Boolean(req.body?.enabled);
+
+        const settingsRow = await db.get("SELECT data FROM global_settings WHERE id = 1");
+        let globalSettings = {};
+        try { if (settingsRow?.data) globalSettings = JSON.parse(settingsRow.data); } catch (_) {}
+
+        globalSettings.reconciliationAutopilotEnabled = nextEnabled;
+        await db.run("INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)", [JSON.stringify(globalSettings)]);
+        await logAuditEvent(req, 'RECONCILIATION_AUTOPILOT_TOGGLED', { enabled: nextEnabled }, 'SUCCESS');
+        io.emit('db_updated');
+
+        res.json({
+            success: true,
+            autopilotActive: nextEnabled,
+            message: nextEnabled
+                ? 'Otomatik mutabakat gönderimi devreye alındı.'
+                : 'Otomatik mutabakat gönderimi durduruldu (iptal edildi).'
+        });
+    } catch (e) {
+        res.status(500).json({ error: 'Otopilot durumu değiştirilemedi: ' + e.message });
     }
 });
 

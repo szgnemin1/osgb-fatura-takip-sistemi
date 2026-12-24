@@ -25,6 +25,7 @@ export const Reconciliation: React.FC = () => {
   // Otopilot State
   const [autopilotStatus, setAutopilotStatus] = useState<AutopilotStatus | null>(null);
   const [isRunningAutopilotCheck, setIsRunningAutopilotCheck] = useState(false);
+  const [isTogglingAutopilot, setIsTogglingAutopilot] = useState(false);
   const [showManualTools, setShowManualTools] = useState(false);
   const [showAutopilotLogsModal, setShowAutopilotLogsModal] = useState(false);
   
@@ -288,11 +289,38 @@ export const Reconciliation: React.FC = () => {
       const res = await db.runAutopilotCheckNow(true);
       await loadAutopilotStatus();
       await loadData();
-      setSuccessMsg('Otopilot kontrolü başarıyla tamamlandı: ' + (res.message || 'İşlemler güncellendi.'));
+      if (res.skipped) {
+        setErrorMsg(res.message || 'Otomatik gönderim kapalı durumda. Önce devreye alın.');
+      } else {
+        setSuccessMsg('Otopilot kontrolü tamamlandı: ' + (res.message || 'İşlemler güncellendi.'));
+      }
     } catch (e: any) {
       setErrorMsg('Otopilot kontrol hatası: ' + e.message);
     } finally {
       setIsRunningAutopilotCheck(false);
+    }
+  };
+
+  const handleToggleAutopilot = async () => {
+    const currentlyActive = autopilotStatus ? autopilotStatus.autopilotActive !== false : true;
+    const nextEnabled = !currentlyActive;
+    const confirmText = nextEnabled
+      ? 'Otomatik mutabakat gönderimini DEVREYE ALMAK istiyor musunuz?\nSistem çeyrek dönem yasal takviminde firmalara otomatik gönderim ve hatırlatma yapacaktır.'
+      : 'Otomatik mutabakat gönderimini İPTAL ETMEK (durdurmak) istiyor musunuz?\nOtomatik gönderim ve hatırlatmalar siz tekrar devreye alana kadar yapılmayacaktır. Manuel gönderim yapmaya devam edebilirsiniz.';
+    if (!window.confirm(confirmText)) return;
+
+    setIsTogglingAutopilot(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const res = await db.toggleAutopilot(nextEnabled);
+      setAutopilotStatus(prev => prev ? { ...prev, autopilotActive: res.autopilotActive } : prev);
+      await loadAutopilotStatus();
+      setSuccessMsg(res.message || (nextEnabled ? 'Otomatik gönderim devreye alındı.' : 'Otomatik gönderim iptal edildi.'));
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Otomatik gönderim durumu değiştirilemedi.');
+    } finally {
+      setIsTogglingAutopilot(false);
     }
   };
 
@@ -521,23 +549,30 @@ export const Reconciliation: React.FC = () => {
   };
 
   // Toplu Çoklu Kanal Gönderimi
-  const handleStartBatch = async () => {
+  const handleStartBatch = async (stage: ReconciliationStage = 'INITIAL', force = false) => {
     setShowBatchModal(false);
     setIsSendingBatch(true);
-    const eligibleCount = items.filter(i => (i.phone && i.phone.trim().length >= 10) || (i.email && i.email.includes('@'))).length;
-    setBatchProgress({ current: 0, total: eligibleCount });
     setErrorMsg('');
     setSuccessMsg('');
 
     try {
-      const res = await db.sendReconciliationBatch(selectedPeriod);
+      const res = await db.sendReconciliationBatch(selectedPeriod, undefined, stage, force);
+      if (res.isTooEarly && !force) {
+        setEarlySendWarning({
+          isTooEarly: true,
+          warning: res.warning || '',
+          recommendedDate: res.recommendedDate || '',
+          action: 'batch',
+          stage
+        });
+        return;
+      }
       setSuccessMsg(res.message || 'Toplu gönderim başarıyla başlatıldı!');
       await loadData();
     } catch (err: any) {
       setErrorMsg(err.message || 'Toplu gönderim sırasında bir hata oluştu.');
     } finally {
       setIsSendingBatch(false);
-      setBatchProgress(null);
     }
   };
 
@@ -728,24 +763,21 @@ export const Reconciliation: React.FC = () => {
         await handleSendSingle(targetItem, stage || 'INITIAL', true);
       }
     } else if (action === 'batch') {
-      await handleSendBatch(stage || 'INITIAL', true);
+      await handleStartBatch(stage || 'INITIAL', true);
     }
   };
 
+  const isAutopilotActive = autopilotStatus ? autopilotStatus.autopilotActive !== false : true;
+
   return (
-    <div className="space-y-4 animate-in fade-in duration-200">
+    <div className="space-y-3.5 animate-in fade-in duration-200">
       
-      {/* 1. ÜST BAŞLIK & DURUM IŞIKLARI (DURUM IŞIĞINDAN YÖNETİCİ NO DÜZENLEME) */}
-      <header className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-3 border-b border-slate-800">
-        <div>
-          <h2 className="text-xl sm:text-2xl font-bold text-slate-100 flex items-center gap-2.5">
-            <Bot className="w-6 h-6 text-emerald-400" /> 
-            Cari Mutabakat & Otomatik Otopilot
-          </h2>
-          <p className="text-slate-400 mt-0.5 text-xs">
-            4 çeyrek dönem yasal takvimine göre otopilot devrededir; müşteri yanıtları anında yöneticiye bildirilir.
-          </p>
-        </div>
+      {/* 1. ÜST BAŞLIK & ENTEGRASYON DURUMLARI */}
+      <header className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5 pb-2.5 border-b border-slate-800">
+        <h2 className="text-xl font-bold text-slate-100 flex items-center gap-2">
+          <Bot className="w-5 h-5 text-emerald-400" />
+          Cari Mutabakat
+        </h2>
 
         {/* Durum Işıkları & Entegrasyon Rozetleri */}
         <div className="flex flex-wrap items-center gap-2 self-start xl:self-auto">
@@ -869,52 +901,87 @@ export const Reconciliation: React.FC = () => {
         </div>
       )}
 
-      {/* 2. OTOPİLOT TAKİP ŞERİDİ (KOMPAKT & BİLGİLENDİRİCİ) */}
-      <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-emerald-950/25 border border-emerald-500/30 rounded-2xl p-3 sm:p-3.5 shadow-md flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0 shadow-inner">
-            <Zap className="w-4 h-4 text-emerald-400" />
+      {/* 2. OTOMATİK GÖNDERİM (OTOPİLOT) KONTROL ŞERİDİ */}
+      <div className={`border rounded-2xl px-3.5 py-2.5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-3 transition-colors ${
+        isAutopilotActive
+          ? 'bg-slate-900 border-emerald-500/35'
+          : 'bg-slate-900 border-rose-500/40'
+      }`}>
+        <div className="flex items-center gap-3 min-w-0">
+          <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+            isAutopilotActive
+              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
+              : 'bg-rose-500/15 border-rose-500/40 text-rose-400'
+          }`}>
+            {isAutopilotActive ? <Zap className="w-4 h-4" /> : <Power className="w-4 h-4" />}
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs sm:text-sm font-extrabold text-white">7/24 Otopilot Devrede:</span>
-              {autopilotStatus?.nextScheduledEvent ? (
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10.5px] font-bold border border-emerald-500/40">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span>🗓️ {autopilotStatus.nextScheduledEvent.quarterName} • {autopilotStatus.nextScheduledEvent.stageName} ({formatDateTR(autopilotStatus.nextScheduledEvent.targetDate)})</span>
-                  {autopilotStatus.nextScheduledEvent.isToday ? (
-                    <b className="text-amber-300 ml-1">⚡ BUGÜN</b>
-                  ) : (
-                    <span className="text-slate-400 ml-1">({autopilotStatus.nextScheduledEvent.daysRemaining} gün kaldı)</span>
-                  )}
+              <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-extrabold border ${
+                isAutopilotActive
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                  : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+              }`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${isAutopilotActive ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
+                {isAutopilotActive ? 'Otomatik Gönderim: DEVREDE' : 'Otomatik Gönderim: İPTAL / KAPALI'}
+              </span>
+
+              {isAutopilotActive && autopilotStatus?.nextScheduledEvent && (
+                <span className="text-[11px] text-slate-300 font-medium truncate">
+                  Sıradaki: <strong className="text-white">{autopilotStatus.nextScheduledEvent.quarterName} • {autopilotStatus.nextScheduledEvent.stageName}</strong>{' '}
+                  ({formatDateTR(autopilotStatus.nextScheduledEvent.targetDate)}
+                  {autopilotStatus.nextScheduledEvent.isToday
+                    ? ' — BUGÜN'
+                    : `, ${autopilotStatus.nextScheduledEvent.daysRemaining} gün`})
                 </span>
-              ) : (
-                <span className="text-xs text-slate-400">Takvim takip ediliyor...</span>
               )}
             </div>
-            <p className="text-slate-400 text-[11px] mt-0.5">
-              Otopilot 4 çeyrek takvimini otomatik takip eder; dilerseniz aşağıdan manuel tarih seçip mutabakat hazırlayabilir veya toplu telefon bilgisi girebilirsiniz.
-            </p>
+            {!isAutopilotActive && (
+              <p className="text-[11px] text-rose-200/80 mt-0.5">
+                Otomatik çeyrek dönem gönderimleri ve hatırlatmalar durduruldu. Yalnızca manuel gönderim çalışır.
+              </p>
+            )}
           </div>
         </div>
 
-        {/* Otopilot Kontrol & Günlük Butonları */}
-        <div className="flex items-center gap-2 shrink-0 self-end md:self-auto">
+        <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
           <button
             type="button"
-            onClick={handleRunAutopilotCheck}
-            disabled={isRunningAutopilotCheck}
-            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            title="Otopilot kontrolünü şimdi çalıştırarak bugüne denk gelen görevleri kontrol et"
+            onClick={handleToggleAutopilot}
+            disabled={isTogglingAutopilot}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+              isAutopilotActive
+                ? 'bg-rose-600/90 hover:bg-rose-500 text-white border border-rose-500/50'
+                : 'bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-500/50'
+            }`}
+            title={isAutopilotActive ? 'Otomatik gönderim ve hatırlatmaları durdur' : 'Otomatik gönderim ve hatırlatmaları tekrar başlat'}
           >
-            {isRunningAutopilotCheck ? <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" /> : <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />}
-            <span>Kontrolü Çalıştır</span>
+            {isTogglingAutopilot ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Power className="w-3.5 h-3.5" />
+            )}
+            <span>{isAutopilotActive ? 'Otomatik Gönderimi İptal Et' : 'Otomatik Gönderimi Devreye Al'}</span>
           </button>
+
+          {isAutopilotActive && (
+            <button
+              type="button"
+              onClick={handleRunAutopilotCheck}
+              disabled={isRunningAutopilotCheck}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              title="Bugüne denk gelen görevleri şimdi kontrol et"
+            >
+              {isRunningAutopilotCheck ? <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" /> : <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />}
+              <span>Kontrol Et</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowAutopilotLogsModal(true)}
             className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold flex items-center gap-1"
-            title="Otopilotun yaptığı tüm otomatik işlem günlüklerini gör"
+            title="Otomatik gönderim günlüklerini görüntüle"
           >
             <Clock className="w-3.5 h-3.5 text-slate-400" />
             <span>Günlükler</span>
@@ -922,12 +989,12 @@ export const Reconciliation: React.FC = () => {
         </div>
       </div>
 
-      {/* 2B. MANUEL TARİH SEÇİMİ & FİRMA TELEFON GİRİŞ ÇUBUĞU */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3 sm:p-3.5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2 bg-slate-950 border border-slate-700 rounded-xl px-3 py-1.5">
-            <Calendar className="w-4 h-4 text-blue-400 shrink-0" />
-            <span className="text-[11px] font-semibold text-slate-400 whitespace-nowrap">Mutabakat Tarihi:</span>
+      {/* 3. TARİH SEÇİMİ & HIZLI İŞLEMLER ÇUBUĞU */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl px-3.5 py-2.5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2 bg-slate-950 border border-slate-700 rounded-xl px-2.5 py-1.5">
+            <Calendar className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+            <span className="text-[11px] font-semibold text-slate-400 whitespace-nowrap">Tarih:</span>
             <input
               type="date"
               value={selectedPeriod}
@@ -939,8 +1006,7 @@ export const Reconciliation: React.FC = () => {
             />
           </div>
 
-          {/* Hızlı Çeyrek Dönem Seçimi */}
-          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl p-1">
+          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-xl p-0.5">
             {(['Q1', 'Q2', 'Q3', 'Q4'] as const).map(qKey => (
               <button
                 key={qKey}
@@ -961,7 +1027,7 @@ export const Reconciliation: React.FC = () => {
             type="button"
             onClick={handlePrepareList}
             disabled={isPreparing}
-            className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors shadow-sm disabled:opacity-50"
+            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-50"
           >
             {isPreparing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
             <span>Listeyi Hazırla</span>
@@ -971,7 +1037,7 @@ export const Reconciliation: React.FC = () => {
             type="button"
             onClick={() => setShowBatchModal(true)}
             disabled={isSendingBatch || items.length === 0}
-            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors shadow-sm disabled:opacity-40"
+            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-40"
             title="Seçili tarihteki bekleyen mutabakatları toplu gönder"
           >
             {isSendingBatch ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
@@ -979,266 +1045,229 @@ export const Reconciliation: React.FC = () => {
           </button>
         </div>
 
-        {/* Firma Telefon & İletişim Giriş Butonu */}
-        <button
-          type="button"
-          onClick={openBulkContactModal}
-          className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors shadow-md shadow-indigo-900/30 shrink-0"
-          title="Eldeki tüm firmaların WhatsApp telefon ve e-posta bilgilerini tek ekrandan hızlıca girin"
-        >
-          <Phone className="w-4 h-4" />
-          <span>Firma Telefonlarını Gir</span>
-          {stats.missingContact > 0 && (
-            <span className="bg-amber-400 text-slate-950 text-[10px] font-extrabold px-1.5 py-0.5 rounded-full">
-              {stats.missingContact} eksik
-            </span>
-          )}
-        </button>
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setShowManualTools(!showManualTools)}
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 border transition-colors ${
+              showManualTools
+                ? 'bg-slate-800 text-white border-slate-600'
+                : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700 hover:text-white'
+            }`}
+            title="4 aşamalı yasal takvim ve mesaj şablonlarını göster/gizle"
+          >
+            <Calendar className="w-3.5 h-3.5 text-slate-400" />
+            <span>Takvim & Şablon</span>
+            {showManualTools ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={openBulkContactModal}
+            className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+            title="Tüm firmaların telefon ve e-posta bilgilerini tek ekrandan düzenle"
+          >
+            <Phone className="w-3.5 h-3.5" />
+            <span>İletişim Gir</span>
+            {stats.missingContact > 0 && (
+              <span className="bg-amber-400 text-slate-950 text-[10px] font-extrabold px-1.5 rounded-full">
+                {stats.missingContact} eksik
+              </span>
+            )}
+          </button>
+        </div>
       </div>
 
-      {/* 3. BÜYÜK 3 ODAK KARTI (KOLAY ANLAŞILIR KOKPİT) */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-        
-        {/* KART 1: ⚠️ İNCELEME GEREKENLER (FARK / İTİRAZ BİLDİRENLER) */}
-        <div
+      {/* 4. TEK KOMPAKT 4'LÜ SEKME & ÖZET ÇUBUĞU (MÜKERRER KARTLAR KALDIRILDI) */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <button
+          type="button"
           onClick={() => setActiveTab('DISPUTED')}
-          className={`p-4 rounded-2xl border transition-all cursor-pointer relative group flex flex-col justify-between ${
+          className={`p-3 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
             activeTab === 'DISPUTED'
-              ? 'bg-rose-950/40 border-rose-500 ring-2 ring-rose-500/40 shadow-lg shadow-rose-950/40'
-              : 'bg-slate-900 border-rose-500/30 hover:border-rose-500/70 hover:bg-rose-950/20'
+              ? 'bg-rose-950/50 border-rose-500 ring-1 ring-rose-500/40 shadow-md'
+              : 'bg-slate-900 border-slate-800 hover:border-rose-500/50'
           }`}
         >
-          <div>
-            <div className="flex items-center justify-between pb-2">
-              <span className="text-[11px] font-bold text-rose-300 uppercase tracking-wide flex items-center gap-1.5">
-                <AlertTriangle className="w-4 h-4 text-rose-400" /> Fark / İtiraz Bildirimi
-              </span>
-              {effectiveDisputed.length > 0 ? (
-                <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[10px] font-extrabold border border-rose-500/40 animate-pulse">
-                  🚨 {effectiveDisputed.length} İnceleme Gerekiyor
-                </span>
-              ) : (
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 text-[10px] font-bold border border-emerald-500/20">
-                  ✅ İtiraz Yok
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-rose-300 flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Fark / İtiraz</span>
+            </div>
+            <div className="flex items-center gap-2 mt-1">
+              <span className="text-2xl font-extrabold text-white font-mono leading-none">{effectiveDisputed.length}</span>
+              {effectiveDisputed.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-rose-500/25 text-rose-200 text-[9.5px] font-bold border border-rose-500/40 animate-pulse">
+                  İncele
                 </span>
               )}
             </div>
-
-            <div className="flex items-baseline gap-2 mt-1">
-              <span className="text-3xl font-extrabold text-white font-mono">{effectiveDisputed.length}</span>
-              <span className="text-xs text-rose-300 font-semibold">Firma</span>
-            </div>
-
-            <p className="text-[11px] text-slate-300 mt-1 leading-snug">
-              Müşterinin belirttiği bakiye farkları, itiraz açıklamaları ve yüklenen ekstre belgeleri.
-            </p>
           </div>
+        </button>
 
-          <div className="pt-3 mt-2 border-t border-rose-500/20 flex items-center justify-between text-xs">
-            <span className="text-[11px] text-rose-300 font-semibold flex items-center gap-1 group-hover:underline">
-              <span>İtirazları İncele</span>
-              <ArrowRight className="w-3 h-3 text-rose-400" />
-            </span>
-            <span className="text-[10px] text-slate-400">Yöneticiye İletildi</span>
-          </div>
-        </div>
-
-        {/* KART 2: ⏳ MÜŞTERİ ONAYI BEKLEYENLER */}
-        <div
-          onClick={() => setActiveTab('PENDING')}
-          className={`p-4 rounded-2xl border transition-all cursor-pointer relative group flex flex-col justify-between ${
-            activeTab === 'PENDING'
-              ? 'bg-amber-950/40 border-amber-500 ring-2 ring-amber-500/40 shadow-lg shadow-amber-950/40'
-              : 'bg-slate-900 border-amber-500/30 hover:border-amber-500/70 hover:bg-amber-950/20'
-          }`}
-        >
-          <div>
-            <div className="flex items-center justify-between pb-2">
-              <span className="text-[11px] font-bold text-amber-300 uppercase tracking-wide flex items-center gap-1.5">
-                <Clock className="w-4 h-4 text-amber-400 animate-pulse" /> Onay Bekleyenler
-              </span>
-              <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-extrabold border border-amber-500/40">
-                Otopilot Takip Döngüsü
-              </span>
-            </div>
-
-            <div className="flex items-baseline gap-2 mt-1">
-              <span className="text-3xl font-extrabold text-white font-mono">{pendingItems.length}</span>
-              <span className="text-xs text-amber-300 font-semibold">Firma Yanıtı Bekleniyor</span>
-            </div>
-
-            <p className="text-[11px] text-slate-300 mt-1 leading-snug">
-              4 aşamalı yasal takvime göre takip edilen ve henüz onay vermeyen mutabakatlar.
-            </p>
-          </div>
-
-          <div className="pt-3 mt-2 border-t border-amber-500/20 flex items-center justify-between text-xs">
-            <span className="text-[11px] text-amber-300 font-semibold flex items-center gap-1 group-hover:underline">
-              <span>Takip Listesini Aç</span>
-              <ArrowRight className="w-3 h-3 text-amber-400" />
-            </span>
-            {overduePendingCount > 0 && (
-              <span className="text-[10px] text-rose-300 font-bold bg-rose-500/20 px-1.5 py-0.5 rounded border border-rose-500/30">
-                {overduePendingCount} Geciken
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* KART 3: 🟢 MUTABIK KALINANLAR & ARŞİV */}
-        <div
-          onClick={() => setActiveTab('APPROVED')}
-          className={`p-4 rounded-2xl border transition-all cursor-pointer relative group flex flex-col justify-between ${
-            activeTab === 'APPROVED'
-              ? 'bg-emerald-950/40 border-emerald-500 ring-2 ring-emerald-500/40 shadow-lg shadow-emerald-950/40'
-              : 'bg-slate-900 border-emerald-500/30 hover:border-emerald-400 hover:bg-emerald-950/20'
-          }`}
-        >
-          <div>
-            <div className="flex items-center justify-between pb-2">
-              <span className="text-[11px] font-bold text-emerald-300 uppercase tracking-wide flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" /> Mutabıklar & Arşiv
-              </span>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-extrabold border border-emerald-500/40">
-                Resmi İmzalı Onaylar
-              </span>
-            </div>
-
-            <div className="flex items-baseline gap-2 mt-1">
-              <span className="text-3xl font-extrabold text-white font-mono">
-                {approvedItems.filter(i => i.is_latest).length}
-              </span>
-              <span className="text-xs text-emerald-300 font-semibold">Firma Onayladı</span>
-            </div>
-
-            <p className="text-[11px] text-slate-300 mt-1 leading-snug">
-              Yetkilisi tarafından onaylanan mektuplar ve mutabakat anı ile güncel anlık bakiye eşleşmesi.
-            </p>
-          </div>
-
-          <div className="pt-3 mt-2 border-t border-emerald-500/20 flex items-center justify-between text-xs">
-            <span className="text-[11px] text-emerald-300 font-semibold flex items-center gap-1 group-hover:underline">
-              <span>Onaylı Listeyi Gör</span>
-              <ArrowRight className="w-3 h-3 text-emerald-400" />
-            </span>
-            <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-              <button
-                type="button"
-                onClick={() => handleExportZip()}
-                disabled={approvedItems.length === 0 || isExportingZip}
-                className="px-2 py-0.5 rounded-md bg-sky-700/80 hover:bg-sky-600 text-sky-100 text-[10px] font-bold flex items-center gap-1 transition-all disabled:opacity-40"
-                title="Tüm onaylı resmi PDF mektuplarını tek bir ZIP olarak indir"
-              >
-                <Archive className="w-3 h-3 text-sky-300" />
-                <span>ZIP</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleExportApprovedToExcel}
-                disabled={filteredApproved.length === 0}
-                className="px-2 py-0.5 rounded-md bg-emerald-700 hover:bg-emerald-600 text-emerald-100 text-[10px] font-bold flex items-center gap-1 transition-all disabled:opacity-40"
-                title="Mutabık firmalar tablosunu Excel formatında indir"
-              >
-                <FileSpreadsheet className="w-3 h-3 text-emerald-300" />
-                <span>Excel</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-      </div>
-
-      {/* 4. EYLEMSEL SEKME ÇUBUĞU (ACTION-ORIENTED TABS) */}
-      <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5 pt-1 overflow-x-auto">
-        <div className="flex items-center gap-1.5 text-xs">
-          {/* Sekme 1: İnceleme Gerekenler */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('DISPUTED')}
-            className={`px-3 py-1.5 rounded-xl font-bold flex items-center gap-2 transition-all whitespace-nowrap text-xs ${
-              activeTab === 'DISPUTED'
-                ? 'bg-rose-600 text-white shadow-md shadow-rose-950'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <AlertTriangle className="w-3.5 h-3.5" />
-            <span>⚠️ İnceleme Gerekenler (Farklar)</span>
-            <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-extrabold ${
-              activeTab === 'DISPUTED' ? 'bg-white/20 text-white' : effectiveDisputed.length > 0 ? 'bg-rose-500 text-white animate-pulse' : 'bg-slate-800 text-slate-300'
-            }`}>
-              {effectiveDisputed.length}
-            </span>
-          </button>
-
-          {/* Sekme 2: Onay Bekleyenler */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('PENDING')}
-            className={`px-3 py-1.5 rounded-xl font-bold flex items-center gap-2 transition-all whitespace-nowrap text-xs ${
-              activeTab === 'PENDING'
-                ? 'bg-amber-600 text-white shadow-md shadow-amber-950'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <Clock className="w-3.5 h-3.5" />
-            <span>⏳ Onay Bekleyenler</span>
-            <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-extrabold ${
-              activeTab === 'PENDING' ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-300'
-            }`}>
-              {pendingItems.length}
-            </span>
-          </button>
-
-          {/* Sekme 3: Mutabıklar & Arşiv */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('APPROVED')}
-            className={`px-3 py-1.5 rounded-xl font-bold flex items-center gap-2 transition-all whitespace-nowrap text-xs ${
-              activeTab === 'APPROVED'
-                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-950'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <CheckCircle2 className="w-3.5 h-3.5" />
-            <span>✅ Mutabıklar & Arşiv</span>
-            <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-extrabold ${
-              activeTab === 'APPROVED' ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-300'
-            }`}>
-              {approvedItems.filter(i => i.is_latest).length}
-            </span>
-          </button>
-
-          {/* Sekme 4: Genel Liste */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('ALL')}
-            className={`px-3 py-1.5 rounded-xl font-bold flex items-center gap-2 transition-all whitespace-nowrap text-xs ${
-              activeTab === 'ALL'
-                ? 'bg-slate-700 text-white shadow-md shadow-slate-900'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>📋 Tüm Firmalar & Cari Hareketler</span>
-            <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-extrabold ${
-              activeTab === 'ALL' ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-300'
-            }`}>
-              {items.length}
-            </span>
-          </button>
-        </div>
-
-        {/* Sağ Taraf: Manuel Araçlar Aç/Kapa Düğmesi */}
         <button
           type="button"
-          onClick={() => setShowManualTools(!showManualTools)}
-          className="text-[11px] font-semibold text-slate-400 hover:text-slate-200 flex items-center gap-1 py-1 px-2.5 rounded-lg hover:bg-slate-800 transition-colors shrink-0"
+          onClick={() => setActiveTab('PENDING')}
+          className={`p-3 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+            activeTab === 'PENDING'
+              ? 'bg-amber-950/50 border-amber-500 ring-1 ring-amber-500/40 shadow-md'
+              : 'bg-slate-900 border-slate-800 hover:border-amber-500/50'
+          }`}
         >
-          <Settings className="w-3 h-3 text-slate-400" />
-          <span>{showManualTools ? 'Manuel Araçları Gizle' : 'Manuel / Tarih Araçları'}</span>
-          {showManualTools ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-amber-300 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Onay Bekleyenler</span>
+            </div>
+            <div className="flex items-center gap-2 mt-1">
+              <span className="text-2xl font-extrabold text-white font-mono leading-none">{pendingItems.length}</span>
+              {overduePendingCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[9.5px] font-bold border border-rose-500/30">
+                  {overduePendingCount} geciken
+                </span>
+              )}
+            </div>
+          </div>
+        </button>
+
+        <div
+          onClick={() => setActiveTab('APPROVED')}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setActiveTab('APPROVED'); }}
+          className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+            activeTab === 'APPROVED'
+              ? 'bg-emerald-950/50 border-emerald-500 ring-1 ring-emerald-500/40 shadow-md'
+              : 'bg-slate-900 border-slate-800 hover:border-emerald-500/50'
+          }`}
+        >
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-emerald-300 flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Mutabıklar & Arşiv</span>
+            </div>
+            <div className="text-2xl font-extrabold text-white font-mono leading-none mt-1">
+              {approvedItems.filter(i => i.is_latest).length}
+            </div>
+          </div>
+          <div className="flex flex-col gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => handleExportZip()}
+              disabled={approvedItems.length === 0 || isExportingZip}
+              className="px-2 py-0.5 rounded-md bg-sky-700/80 hover:bg-sky-600 text-sky-100 text-[10px] font-bold flex items-center gap-1 disabled:opacity-40"
+              title="Onaylı PDF arşivini ZIP indir"
+            >
+              <Archive className="w-3 h-3" />
+              <span>ZIP</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportApprovedToExcel}
+              disabled={filteredApproved.length === 0}
+              className="px-2 py-0.5 rounded-md bg-emerald-700 hover:bg-emerald-600 text-emerald-100 text-[10px] font-bold flex items-center gap-1 disabled:opacity-40"
+              title="Onaylı listeyi Excel indir"
+            >
+              <FileSpreadsheet className="w-3 h-3" />
+              <span>Excel</span>
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('ALL')}
+          className={`p-3 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+            activeTab === 'ALL'
+              ? 'bg-slate-800 border-slate-500 ring-1 ring-slate-500/40 shadow-md'
+              : 'bg-slate-900 border-slate-800 hover:border-slate-600'
+          }`}
+        >
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Tüm Firmalar</span>
+            </div>
+            <div className="text-2xl font-extrabold text-white font-mono leading-none mt-1">{items.length}</div>
+          </div>
         </button>
       </div>
+
+      {/* 4B. YASAL TAKVİM & MESAJ ŞABLONLARI (İSTEĞE BAĞLI AÇILIR PANEL) */}
+      {showManualTools && (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-2.5 animate-in fade-in">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+              <Calendar className="w-3.5 h-3.5 text-emerald-400" />
+              4 Aşamalı Yasal Takvim & Mesaj Şablonları
+              {selectedQuarterKey && <span className="text-emerald-400">({selectedQuarterKey})</span>}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowManualTools(false)}
+              className="text-slate-400 hover:text-white p-1"
+              title="Kapat"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {(() => {
+            const activeSchedule = quarterSchedules.find(s => s.quarterKey === selectedQuarterKey) || quarterSchedules[2];
+            if (!activeSchedule) {
+              return <div className="text-xs text-slate-400 py-2">Takvim bilgisi yükleniyor...</div>;
+            }
+            return (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5">
+                {activeSchedule.stages.map((st, idx) => {
+                  const stageColors = {
+                    'INITIAL': { border: 'border-sky-500/30', bg: 'bg-sky-500/5', badge: 'bg-sky-500/20 text-sky-300 border-sky-500/30', btn: 'bg-sky-600 hover:bg-sky-500 text-white' },
+                    'REMINDER_1': { border: 'border-amber-500/30', bg: 'bg-amber-500/5', badge: 'bg-amber-500/20 text-amber-300 border-amber-500/30', btn: 'bg-amber-600 hover:bg-amber-500 text-white' },
+                    'REMINDER_2': { border: 'border-orange-500/30', bg: 'bg-orange-500/5', badge: 'bg-orange-500/20 text-orange-300 border-orange-500/30', btn: 'bg-orange-600 hover:bg-orange-500 text-white' },
+                    'FINAL_NOTICE': { border: 'border-rose-500/30', bg: 'bg-rose-500/5', badge: 'bg-rose-500/20 text-rose-300 border-rose-500/30', btn: 'bg-rose-600 hover:bg-rose-500 text-white' }
+                  }[st.stage];
+                  return (
+                    <div key={st.stage} className={`p-3 rounded-xl border ${stageColors.border} ${stageColors.bg} flex flex-col justify-between gap-2`}>
+                      <div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] font-bold text-slate-400 uppercase">Aşama {idx + 1}</span>
+                          <span className={`text-[9.5px] px-1.5 py-0.5 rounded font-semibold border ${stageColors.badge}`}>{st.targetDesc}</span>
+                        </div>
+                        <div className="text-xs font-bold text-white mt-1">{st.name}</div>
+                        <p className="text-[10.5px] text-slate-300 mt-1 leading-snug">{st.ruleDesc}</p>
+                        {st.weekendNote && (
+                          <div className="mt-1.5 text-[9.5px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 px-1.5 py-0.5 rounded">
+                            {st.weekendNote}
+                          </div>
+                        )}
+                      </div>
+                      <div className="pt-2 border-t border-slate-800/60 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (st.stage === 'INITIAL') setShowBatchModal(true);
+                            else handleBulkRemind(st.stage);
+                          }}
+                          className={`flex-1 py-1 px-2 rounded-lg text-[10.5px] font-bold transition-colors ${stageColors.btn}`}
+                        >
+                          {st.stage === 'INITIAL' ? 'İlk Gönder' : 'Hatırlat'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPreviewModal(st.stage)}
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10.5px] font-semibold border border-slate-700 transition-colors"
+                          title="Mesaj şablonunu önizle"
+                        >
+                          Şablon
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
+        </div>
+      )}
 
       {/* 5. SEKME İÇERİKLERİ */}
       <div className="space-y-4">
@@ -1262,14 +1291,14 @@ export const Reconciliation: React.FC = () => {
                   <table className="w-full text-left text-xs">
                     <thead className="bg-slate-950 border-b border-slate-800 text-slate-400 font-semibold text-[11px]">
                       <tr>
-                        <th className="py-2.5 px-3">Firma Adı & İletişim</th>
-                        <th className="py-2.5 px-3">Dönem & Zaman</th>
-                        <th className="py-2.5 px-3">İtiraz Eden Yetkili</th>
-                        <th className="py-2.5 px-3 text-right">Bizdeki Bakiye</th>
-                        <th className="py-2.5 px-3 text-right">Müşteri Beyanı</th>
-                        <th className="py-2.5 px-3 text-center">Fark Durumu</th>
-                        <th className="py-2.5 px-3">Müşteri Notu & Yüklenen Belge</th>
-                        <th className="py-2.5 px-3 text-right">İşlemler</th>
+                        <th className="py-2.5 px-2.5">Firma & İletişim</th>
+                        <th className="py-2.5 px-2">Dönem</th>
+                        <th className="py-2.5 px-2">Yetkili</th>
+                        <th className="py-2.5 px-2 text-right">Bizdeki</th>
+                        <th className="py-2.5 px-2 text-right">Beyan</th>
+                        <th className="py-2.5 px-2 text-center">Fark</th>
+                        <th className="py-2.5 px-2">Not & Belge</th>
+                        <th className="py-2.5 px-2.5 text-right">İşlem</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
@@ -1282,71 +1311,66 @@ export const Reconciliation: React.FC = () => {
                         return (
                           <tr key={item.id} className="hover:bg-slate-800/40 transition-colors">
                             {/* Firma Adı & İletişim */}
-                            <td className="py-2 px-3">
-                              <div className="font-semibold text-white text-xs leading-tight">{item.firm_name}</div>
-                              <div className="flex items-center gap-2 mt-0.5 text-[10px] text-slate-400">
+                            <td className="py-2 px-2.5 max-w-[190px]">
+                              <div className="font-semibold text-white text-xs leading-tight truncate" title={item.firm_name}>{item.firm_name}</div>
+                              <div className="flex items-center gap-1.5 mt-0.5 text-[10px] text-slate-400 flex-wrap">
                                 {item.phone && (
                                   <span className="font-mono text-emerald-400 flex items-center gap-0.5">
                                     <Phone className="w-2.5 h-2.5" /> {item.phone}
                                   </span>
                                 )}
                                 {item.email && (
-                                  <span className="text-sky-400 truncate max-w-[130px]" title={item.email}>
-                                    ✉️ {item.email}
+                                  <span className="text-sky-400 truncate max-w-[125px]" title={item.email}>
+                                    {item.email}
                                   </span>
                                 )}
                               </div>
                             </td>
 
                             {/* Dönem & İtiraz Zamanı */}
-                            <td className="py-2 px-3 whitespace-nowrap">
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono text-[10.5px] border border-slate-700">
-                                🗓️ {formatDateTR(item.period)}
+                            <td className="py-2 px-2 whitespace-nowrap">
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono text-[10px] border border-slate-700">
+                                {formatDateTR(item.period)}
                               </span>
                               {item.response_at && (
-                                <div className="text-[10px] text-rose-300/80 mt-0.5">
-                                  ⏰ {new Date(item.response_at).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' })}
+                                <div className="text-[9.5px] text-rose-300/80 mt-0.5">
+                                  {new Date(item.response_at).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' })}
                                 </div>
                               )}
                             </td>
 
                             {/* İtiraz Eden Yetkili */}
-                            <td className="py-2 px-3 whitespace-nowrap">
-                              <div className="font-semibold text-rose-300 text-xs">
-                                👤 {item.responder_name || 'Yetkili'}
+                            <td className="py-2 px-2 whitespace-nowrap" title={item.client_ip ? `IP: ${item.client_ip}` : undefined}>
+                              <div className="font-semibold text-rose-300 text-[11px]">
+                                {item.responder_name || 'Yetkili'}
                               </div>
-                              <div className="text-[10px] text-slate-400">
+                              <div className="text-[9.5px] text-slate-400">
                                 {item.responder_title || 'Yetkili'}
                               </div>
-                              {item.client_ip && (
-                                <div className="text-[9px] text-slate-500 font-mono">
-                                  IP: {item.client_ip}
-                                </div>
-                              )}
                             </td>
 
                             {/* Bizdeki Bakiye */}
-                            <td className="py-2 px-3 text-right font-mono font-bold whitespace-nowrap">
+                            <td className="py-2 px-2 text-right font-mono font-bold whitespace-nowrap text-[11px]">
                               {recBal > 0 ? (
-                                <span className="text-rose-400">{recBal.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL <span className="text-[9.5px] font-normal">(Borç)</span></span>
+                                <span className="text-rose-400">{recBal.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} ₺</span>
                               ) : recBal < 0 ? (
-                                <span className="text-emerald-400">{Math.abs(recBal).toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL <span className="text-[9.5px] font-normal">(Alacak)</span></span>
+                                <span className="text-emerald-400">-{Math.abs(recBal).toLocaleString('tr-TR', { minimumFractionDigits: 2 })} ₺</span>
                               ) : (
-                                <span className="text-slate-400">0.00 TL</span>
+                                <span className="text-slate-400">0,00 ₺</span>
                               )}
                             </td>
 
                             {/* Müşterinin Belirttiği */}
-                            <td className="py-2 px-3 text-right font-mono font-bold whitespace-nowrap">
+                            <td className="py-2 px-2 text-right font-mono font-bold whitespace-nowrap text-[11px]">
                               {clientBal != null ? (
-                                <span className="text-amber-300 font-bold">{clientBal.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL</span>
+                                <span className="text-amber-300 font-bold">{clientBal.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} ₺</span>
                               ) : (
-                                <span className="text-slate-500 italic text-[10.5px]">Belirtilmedi</span>
+                                <span className="text-slate-500 italic text-[10px]">—</span>
                               )}
                             </td>
 
                             {/* Fark Durumu */}
-                            <td className="py-2 px-3 text-center whitespace-nowrap">
+                            <td className="py-2 px-2 text-center whitespace-nowrap">
                               {diff != null ? (
                                 Math.abs(diff) < 0.01 ? (
                                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[10px] font-bold">
@@ -1354,18 +1378,18 @@ export const Reconciliation: React.FC = () => {
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[10px] font-bold" title="Kayıtlarımız ile müşteri bildirimi arasındaki bakiye farkı">
-                                    Fark: {Math.abs(diff).toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL
+                                    {Math.abs(diff).toLocaleString('tr-TR', { minimumFractionDigits: 2 })} ₺
                                   </span>
                                 )
                               ) : (
                                 <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-400 text-[10px] font-bold">
-                                  Fark Bildirildi
+                                  Fark
                                 </span>
                               )}
                             </td>
 
                             {/* Müşteri Notu & Belge */}
-                            <td className="py-2 px-3 max-w-xs">
+                            <td className="py-2 px-2 max-w-[175px]">
                               {item.response_note ? (
                                 <div 
                                   className="text-slate-300 text-[11px] truncate cursor-pointer hover:text-white hover:underline"
@@ -1384,21 +1408,21 @@ export const Reconciliation: React.FC = () => {
                                     href={`/api/mutabakat/dispute-file/${item.token}`}
                                     target="_blank"
                                     rel="noreferrer"
-                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-[10px] font-bold transition-colors"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-[9.5px] font-bold transition-colors"
                                     title="Karşı firmanın yüklediği ekstreyi indir / aç"
                                   >
-                                    <Paperclip className="w-3 h-3 text-sky-400 shrink-0" />
-                                    <span className="truncate max-w-[140px] font-mono">{item.dispute_file_name}</span>
-                                    <Download className="w-2.5 h-2.5 text-sky-300 ml-0.5 shrink-0" />
+                                    <Paperclip className="w-2.5 h-2.5 text-sky-400 shrink-0" />
+                                    <span className="truncate max-w-[115px] font-mono">{item.dispute_file_name}</span>
+                                    <Download className="w-2.5 h-2.5 text-sky-300 shrink-0" />
                                   </a>
                                 </div>
                               ) : (
-                                <div className="text-[9.5px] text-slate-500 mt-0.5">Dosya yüklenmedi</div>
+                                <div className="text-[9.5px] text-slate-500 mt-0.5">Belge yok</div>
                               )}
                             </td>
 
                             {/* İşlemler */}
-                            <td className="py-2 px-3 text-right whitespace-nowrap">
+                            <td className="py-2 px-2.5 text-right whitespace-nowrap">
                               <div className="flex items-center justify-end gap-1">
                                 <button
                                   type="button"
@@ -2171,185 +2195,7 @@ export const Reconciliation: React.FC = () => {
 
       </div>
 
-      {/* 6. MANUEL İŞLEMLER & ÖZEL TARİH SEÇİMİ (AÇILIR / KAPANIR ACCORDION) */}
-      {showManualTools && (
-        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3.5 animate-in fade-in">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-slate-800">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-semibold text-slate-300 flex items-center gap-1.5 shrink-0">
-                <Calendar className="w-3.5 h-3.5 text-emerald-400" /> Manuel Kesim Tarihi:
-              </span>
-              <input
-                type="date"
-                value={selectedPeriod}
-                onChange={(e) => setSelectedPeriod(e.target.value)}
-                className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-white text-xs font-semibold outline-none focus:border-emerald-500 cursor-pointer"
-              />
-              <button
-                type="button"
-                onClick={handlePrepareList}
-                disabled={isPreparing}
-                className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 border border-slate-700 transition-colors disabled:opacity-50 shrink-0"
-                title="Seçilen tarihe kadar olan tüm cari hareketleri hesaplar ve listeyi yeniler"
-              >
-                {isPreparing ? <Loader2 className="w-3 h-3 animate-spin text-emerald-400" /> : <RefreshCw className="w-3 h-3 text-emerald-400" />}
-                <span>Bakiyeleri Hesapla</span>
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0 flex-wrap">
-              <button
-                type="button"
-                onClick={() => setShowBatchModal(true)}
-                disabled={isSendingBatch || items.length === 0}
-                className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-sky-600 hover:opacity-90 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-50"
-              >
-                {isSendingBatch ? (
-                  <>
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                    <span>Gönderiliyor...</span>
-                  </>
-                ) : (
-                  <>
-                    <Send className="w-3 h-3" />
-                    <span>Çoklu Kanal Toplu Gönderim</span>
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* 4 Çeyrek Hızlı Seçim Butonları */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-950 p-2 rounded-xl border border-slate-800">
-            {[
-              { key: 'Q1', label: '1. Çeyrek', date: '31 Mart', followup: 'Nisan' },
-              { key: 'Q2', label: '2. Çeyrek', date: '30 Haziran', followup: 'Temmuz' },
-              { key: 'Q3', label: '3. Çeyrek', date: '30 Eylül', followup: 'Ekim' },
-              { key: 'Q4', label: '4. Çeyrek', date: '31 Aralık', followup: 'Ocak (Yıl Sonu)' },
-            ].map(q => {
-              const isSelected = selectedQuarterKey === q.key;
-              return (
-                <button
-                  key={q.key}
-                  type="button"
-                  onClick={() => handleSelectQuarter(q.key as any)}
-                  className={`px-3 py-2 rounded-xl text-left transition-all ${
-                    isSelected
-                      ? 'bg-emerald-600 text-white font-bold shadow-md shadow-emerald-900/30'
-                      : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
-                  }`}
-                >
-                  <div className="text-xs leading-tight font-bold">{q.label}</div>
-                  <div className={`text-[10px] leading-tight mt-0.5 ${isSelected ? 'text-emerald-100' : 'text-slate-400'}`}>
-                    {q.date} • {q.followup}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Seçili Çeyreğin 4 Aşamalı Yol Haritası */}
-          {(() => {
-            const activeSchedule = quarterSchedules.find(s => s.quarterKey === selectedQuarterKey) || quarterSchedules[2];
-            if (!activeSchedule) return null;
-
-            return (
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2.5 pt-1">
-                {activeSchedule.stages.map((st, idx) => {
-                  const stageColors = {
-                    'INITIAL': {
-                      border: 'border-sky-500/30',
-                      bg: 'bg-sky-500/5',
-                      badge: 'bg-sky-500/20 text-sky-300 border-sky-500/30',
-                      btn: 'bg-sky-600 hover:bg-sky-500 text-white',
-                      icon: '📤'
-                    },
-                    'REMINDER_1': {
-                      border: 'border-amber-500/30',
-                      bg: 'bg-amber-500/5',
-                      badge: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
-                      btn: 'bg-amber-600 hover:bg-amber-500 text-white',
-                      icon: '🔔'
-                    },
-                    'REMINDER_2': {
-                      border: 'border-orange-500/30',
-                      bg: 'bg-orange-500/5',
-                      badge: 'bg-orange-500/20 text-orange-300 border-orange-500/30',
-                      btn: 'bg-orange-600 hover:bg-orange-500 text-white',
-                      icon: '⚠️'
-                    },
-                    'FINAL_NOTICE': {
-                      border: 'border-rose-500/30',
-                      bg: 'bg-rose-500/5',
-                      badge: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
-                      btn: 'bg-rose-600 hover:bg-rose-500 text-white',
-                      icon: '🚨'
-                    }
-                  }[st.stage];
-
-                  return (
-                    <div
-                      key={st.stage}
-                      className={`p-3 rounded-xl border ${stageColors.border} ${stageColors.bg} flex flex-col justify-between space-y-2 relative group`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wide">
-                            Aşama {idx + 1}
-                          </span>
-                          <span className={`text-[9.5px] px-1.5 py-0.2 rounded font-semibold border ${stageColors.badge}`}>
-                            {st.targetDesc}
-                          </span>
-                        </div>
-
-                        <div className="text-xs font-bold text-white mt-1 flex items-center gap-1.5">
-                          <span>{stageColors.icon}</span>
-                          <span>{st.name}</span>
-                        </div>
-
-                        <p className="text-[10.5px] text-slate-300 mt-1 leading-snug">
-                          {st.ruleDesc}
-                        </p>
-
-                        {st.weekendNote && (
-                          <div className="mt-1.5 text-[9.5px] text-amber-300/90 bg-amber-500/10 border border-amber-500/20 px-1.5 py-0.5 rounded">
-                            📌 {st.weekendNote}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="pt-2 border-t border-slate-800/60 flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (st.stage === 'INITIAL') {
-                              setShowBatchModal(true);
-                            } else {
-                              handleBulkRemind(st.stage);
-                            }
-                          }}
-                          className={`flex-1 py-1 px-2 rounded-lg text-[10.5px] font-bold flex items-center justify-center gap-1 transition-colors ${stageColors.btn}`}
-                        >
-                          <span>{st.stage === 'INITIAL' ? 'İlk Gönder' : 'Bu Aşamayı Hatırlat'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => openPreviewModal(st.stage)}
-                          className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10.5px] border border-slate-700 transition-colors"
-                          title="Bu aşamanın resmi WhatsApp ve E-Posta şablonunu gör"
-                        >
-                          👁️
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            );
-          })()}
-        </div>
-      )}
+      {/* (Yasal Takvim & Mesaj Şablonları paneli yukarıdaki 4B bölümüne taşındı; mükerrer manuel araçlar kaldırıldı) */}
 
       {/* ============================================================ */}
       {/* 7. TÜM MODALLAR */}
@@ -2704,7 +2550,7 @@ export const Reconciliation: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={handleStartBatch}
+                onClick={() => handleStartBatch('INITIAL', false)}
                 className="px-5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 via-teal-600 to-sky-600 hover:opacity-90 text-white text-xs font-bold flex items-center gap-1.5 shadow-lg shadow-emerald-950"
               >
                 <Send className="w-3.5 h-3.5" />
