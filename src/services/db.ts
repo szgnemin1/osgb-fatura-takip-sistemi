@@ -455,14 +455,21 @@ export const db = {
     }
   },
 
-  // --- GİDER YÖNETİMİ ---
+  // --- GİDER YÖNETİMİ (GİDER CARİ & GELEN FATURA) ---
   getExpenseCategories: (): ExpenseCategory[] => getStorage<ExpenseCategory[]>(STORAGE_KEYS.EXPENSE_CATEGORIES, []),
   
-  addExpenseCategory: (name: string) => {
+  addExpenseCategory: (name: string, extra?: Partial<Omit<ExpenseCategory, 'id' | 'name'>>) => {
     const cats = getStorage<ExpenseCategory[]>(STORAGE_KEYS.EXPENSE_CATEGORIES, []);
-    const newCat = { id: generateId(), name };
+    const newCat: ExpenseCategory = { id: generateId(), name, ...(extra || {}) };
     setStorage(STORAGE_KEYS.EXPENSE_CATEGORIES, [...cats, newCat]);
     return newCat;
+  },
+
+  updateExpenseCategory: (updated: ExpenseCategory) => {
+    const cats = getStorage<ExpenseCategory[]>(STORAGE_KEYS.EXPENSE_CATEGORIES, []);
+    const next = cats.map(c => c.id === updated.id ? { ...c, ...updated } : c);
+    setStorage(STORAGE_KEYS.EXPENSE_CATEGORIES, next);
+    return updated;
   },
 
   deleteExpenseCategory: (id: string) => {
@@ -485,18 +492,79 @@ export const db = {
     }
   },
 
+  recalculateExpenseInvoiceStatuses: (expenses: Expense[]): Expense[] => {
+    const paymentsByInvoice = new Map<string, Expense[]>();
+    for (const item of expenses) {
+      if (item.entryType === 'PAYMENT' && item.linkedInvoiceId) {
+        const list = paymentsByInvoice.get(item.linkedInvoiceId) || [];
+        list.push(item);
+        paymentsByInvoice.set(item.linkedInvoiceId, list);
+      }
+    }
+    return expenses.map(item => {
+      if (item.entryType === 'PAYMENT') return item;
+      if (item.legacyPaid) {
+        return {
+          ...item,
+          entryType: 'INVOICE' as const,
+          invoiceDate: item.invoiceDate || item.date,
+          paymentDate: item.paymentDate || item.date,
+          status: 'PAID' as const,
+        };
+      }
+      const linked = paymentsByInvoice.get(item.id) || [];
+      if (linked.length === 0) {
+        return {
+          ...item,
+          entryType: 'INVOICE' as const,
+          invoiceDate: item.invoiceDate || item.date,
+          paymentDate: '',
+          status: 'UNPAID' as const,
+        };
+      }
+      const paidSum = linked.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const latestDate = linked
+        .map(p => p.paymentDate || p.date)
+        .filter(Boolean)
+        .sort()
+        .pop() || '';
+      const status = paidSum >= (Number(item.amount) || 0) - 0.01 ? 'PAID' : 'PARTIAL';
+      return {
+        ...item,
+        entryType: 'INVOICE' as const,
+        invoiceDate: item.invoiceDate || item.date,
+        paymentDate: latestDate,
+        status: status as 'PAID' | 'PARTIAL',
+      };
+    });
+  },
+
   getExpenses: (): Expense[] => getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []),
 
   addExpense: (expense: Omit<Expense, 'id'>) => {
     const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []);
-    const newExpense = { ...expense, id: generateId() };
-    setStorage(STORAGE_KEYS.EXPENSES, [...expenses, newExpense]);
-    return newExpense;
+    const newExpense: Expense = {
+      ...expense,
+      id: generateId(),
+      entryType: expense.entryType || 'INVOICE',
+    };
+    const next = db.recalculateExpenseInvoiceStatuses([...expenses, newExpense]);
+    setStorage(STORAGE_KEYS.EXPENSES, next);
+    return next.find(e => e.id === newExpense.id) || newExpense;
+  },
+
+  updateExpense: (updated: Expense) => {
+    const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []);
+    const mapped = expenses.map(e => e.id === updated.id ? { ...e, ...updated } : e);
+    const next = db.recalculateExpenseInvoiceStatuses(mapped);
+    setStorage(STORAGE_KEYS.EXPENSES, next);
+    return next.find(e => e.id === updated.id) || updated;
   },
 
   deleteExpense: (id: string) => {
     const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []);
-    setStorage(STORAGE_KEYS.EXPENSES, expenses.filter(e => e.id !== id));
+    const remaining = db.recalculateExpenseInvoiceStatuses(expenses.filter(e => e.id !== id));
+    setStorage(STORAGE_KEYS.EXPENSES, remaining);
     if (!isElectron) {
       fetchWithAuth('/api/expenses/delete', {
         method: 'POST',
@@ -567,7 +635,7 @@ export const db = {
     const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []).filter(t => (t.status || 'APPROVED') === 'APPROVED');
     const billed = transactions.filter(t => t.type === TransactionType.INVOICE).reduce((sum, t) => sum + t.debt, 0);
     const collected = transactions.filter(t => t.type === TransactionType.PAYMENT).reduce((sum, t) => sum + t.credit, 0);
-    const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []).reduce((sum, e) => sum + e.amount, 0);
+    const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []).filter(e => e.entryType !== 'PAYMENT').reduce((sum, e) => sum + e.amount, 0);
     return { 
         totalBilled: billed, 
         totalCollected: collected, 

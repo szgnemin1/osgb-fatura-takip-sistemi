@@ -160,7 +160,14 @@ export interface LogEntry {
 export interface ExpenseCategory {
   id: string;
   name: string;
+  taxNumber?: string;
+  phone?: string;
+  iban?: string;
+  notes?: string;
 }
+
+export type ExpenseEntryType = 'INVOICE' | 'PAYMENT';
+export type ExpensePaymentStatus = 'UNPAID' | 'PARTIAL' | 'PAID';
 
 export interface Expense {
   id: string;
@@ -170,6 +177,15 @@ export interface Expense {
   description: string;
   month: number;
   year: number;
+  entryType?: ExpenseEntryType;
+  invoiceDate?: string;
+  paymentDate?: string;
+  dueDate?: string;
+  invoiceNo?: string;
+  paymentMethod?: string;
+  status?: ExpensePaymentStatus;
+  linkedInvoiceId?: string;
+  legacyPaid?: boolean;
 }
 
 // --- KULLANICI YÖNETİMİ TİPLERİ ---

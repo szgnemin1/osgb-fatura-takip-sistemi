@@ -635,6 +635,49 @@ async function createDatabaseBackup() {
         console.error("Reconciliations migration hatası:", migErr);
     }
 
+    // Gider Cari & Gelen Fatura Sistemi Migrasyonu (Eski gider kayıtlarını uyarla)
+    try {
+        const expTable = await db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='expenses'");
+        if (expTable) {
+            const rows = await db.all("SELECT id, data FROM expenses");
+            const toUpdate = [];
+            for (const row of rows) {
+                try {
+                    const item = JSON.parse(row.data);
+                    if (item && typeof item === 'object' && !item.entryType) {
+                        const fallbackDate = item.date || '';
+                        const upgraded = {
+                            ...item,
+                            entryType: 'INVOICE',
+                            invoiceDate: item.invoiceDate || fallbackDate,
+                            paymentDate: item.paymentDate || fallbackDate,
+                            status: item.status || 'PAID',
+                            legacyPaid: true
+                        };
+                        toUpdate.push({ id: row.id, data: JSON.stringify(upgraded) });
+                    }
+                } catch (_) {}
+            }
+            if (toUpdate.length > 0) {
+                await db.run('BEGIN IMMEDIATE TRANSACTION');
+                try {
+                    const updStmt = await db.prepare('UPDATE expenses SET data = ? WHERE id = ?');
+                    for (const u of toUpdate) {
+                        await updStmt.run(u.data, u.id);
+                    }
+                    await updStmt.finalize();
+                    await db.run('COMMIT');
+                    console.log(`[Gider Cari Migrasyonu] ${toUpdate.length} eski gider kaydı gelen fatura/ödeme yapısına uyarlandı.`);
+                } catch (txErr) {
+                    try { await db.run('ROLLBACK'); } catch (_) {}
+                    throw txErr;
+                }
+            }
+        }
+    } catch (expMigErr) {
+        console.error('[Gider Cari Migrasyonu] Hata:', expMigErr);
+    }
+
     console.log("SQLite Veritabanına Bağlanıldı (Çoklu Kullanıcı WAL Modu & Güvenlik Denetim Tablosu Aktif).");
 
     // users.json içindeki 2FA gizli anahtarlarını AES-256-GCM ile şifrele (Migration)

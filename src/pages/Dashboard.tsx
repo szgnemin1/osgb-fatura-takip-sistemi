@@ -80,7 +80,7 @@ const Dashboard = () => {
     const activeTetkik = tetkikOverride ?? tetkikIncomeRef.current;
     const firms = db.getFirms();
     const transactions = db.getTransactions();
-    const expenses = db.getExpenses();
+    const expenses = db.getExpenses().filter(e => e.entryType !== 'PAYMENT');
     const now = new Date();
     const currentMonth = now.getMonth() + 1;
     const currentYear = now.getFullYear();
