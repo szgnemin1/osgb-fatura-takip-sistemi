@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
 import React, { useEffect, useMemo, useState } from 'react';
 import { db } from '../services/db';
-import { ExpenseCategory, Expense, Transaction, ExpensePaymentStatus } from '../types';
+import { ExpenseCategory, Expense, Transaction, ExpensePaymentStatus, TransactionType } from '../types';
 import {
   Wallet, Plus, Trash2, PieChart as PieIcon, CalendarDays, TrendingUp,
   ChevronLeft, ChevronRight, X, Scale, BarChart3, Search, Edit2,
@@ -93,6 +93,11 @@ const Expenses = () => {
   const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'ALL' | 'INVOICE' | 'PAYMENT' | 'UNPAID'>('ALL');
   const [ledgerYearFilter, setLedgerYearFilter] = useState<string>('ALL');
   const [ledgerSearch, setLedgerSearch] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState<number>(60);
+
+  useEffect(() => {
+    setVisibleLimit(60);
+  }, [selectedCategoryId, ledgerTypeFilter, ledgerYearFilter, ledgerSearch]);
 
   // Modals
   const [showInvoiceModal, setShowInvoiceModal] = useState(false);
@@ -316,8 +321,7 @@ const Expenses = () => {
     };
   }, [selectedCategoryId, accounting, invoiceExpenses.length, expenses.length]);
 
-  // Kronolojik Cari Ekstre (Bakiye Hesabı Dahil)
-  const ledgerRows = useMemo(() => {
+    const allScopedRows = useMemo(() => {
     const scoped = selectedCategoryId === 'ALL'
       ? expenses
       : expenses.filter(e => e.categoryId === selectedCategoryId);
@@ -381,24 +385,63 @@ const Expenses = () => {
       };
     });
 
+    return rows.reverse();
+  }, [expenses, selectedCategoryId, accounting]);
+
+  const baseFilteredRows = useMemo(() => {
     const q = ledgerSearch.trim().toLocaleLowerCase('tr-TR');
-    return rows
-      .filter(r => {
-        if (ledgerTypeFilter === 'INVOICE' && r.isPayment) return false;
-        if (ledgerTypeFilter === 'PAYMENT' && !r.isPayment) return false;
-        if (ledgerTypeFilter === 'UNPAID' && (r.isPayment || r.derivedStatus === 'PAID')) return false;
-        if (ledgerYearFilter !== 'ALL' && String(r.expense.year) !== ledgerYearFilter) return false;
-        if (!q) return true;
-        return (
-          r.categoryName.toLocaleLowerCase('tr-TR').includes(q) ||
-          (r.expense.invoiceNo || '').toLocaleLowerCase('tr-TR').includes(q) ||
-          (r.expense.description || '').toLocaleLowerCase('tr-TR').includes(q) ||
-          (r.expense.paymentMethod || '').toLocaleLowerCase('tr-TR').includes(q) ||
-          (r.linkedInvoiceNo || '').toLocaleLowerCase('tr-TR').includes(q)
-        );
-      })
-      .reverse();
-  }, [expenses, selectedCategoryId, accounting, ledgerTypeFilter, ledgerYearFilter, ledgerSearch]);
+    return allScopedRows.filter(r => {
+      if (ledgerYearFilter !== 'ALL' && String(r.expense.year) !== ledgerYearFilter) return false;
+      if (!q) return true;
+      return (
+        r.categoryName.toLocaleLowerCase('tr-TR').includes(q) ||
+        (r.expense.invoiceNo || '').toLocaleLowerCase('tr-TR').includes(q) ||
+        (r.expense.description || '').toLocaleLowerCase('tr-TR').includes(q) ||
+        (r.expense.paymentMethod || '').toLocaleLowerCase('tr-TR').includes(q) ||
+        (r.linkedInvoiceNo || '').toLocaleLowerCase('tr-TR').includes(q)
+      );
+    });
+  }, [allScopedRows, ledgerYearFilter, ledgerSearch]);
+
+  const ledgerCounts = useMemo(() => {
+    let invoice = 0;
+    let payment = 0;
+    let unpaid = 0;
+    for (const r of baseFilteredRows) {
+      if (r.isPayment) {
+        payment++;
+      } else {
+        invoice++;
+        if (r.derivedStatus !== 'PAID') unpaid++;
+      }
+    }
+    return { all: baseFilteredRows.length, invoice, payment, unpaid };
+  }, [baseFilteredRows]);
+
+  const ledgerRows = useMemo(() => {
+    if (ledgerTypeFilter === 'ALL') return baseFilteredRows;
+    return baseFilteredRows.filter(r => {
+      if (ledgerTypeFilter === 'INVOICE') return !r.isPayment;
+      if (ledgerTypeFilter === 'PAYMENT') return r.isPayment;
+      if (ledgerTypeFilter === 'UNPAID') return !r.isPayment && r.derivedStatus !== 'PAID';
+      return true;
+    });
+  }, [baseFilteredRows, ledgerTypeFilter]);
+
+  const displayedLedgerRows = useMemo(
+    () => ledgerRows.slice(0, visibleLimit),
+    [ledgerRows, visibleLimit]
+  );
+
+  const filteredTotals = useMemo(() => {
+    let totalDebt = 0;
+    let totalPaid = 0;
+    for (const r of ledgerRows) {
+      totalDebt += r.debt;
+      totalPaid += r.paid;
+    }
+    return { totalDebt, totalPaid, netDiff: totalDebt - totalPaid };
+  }, [ledgerRows]);
 
   // Ödeme modalında seçili carinin ödenmemiş / kısmi faturaları
   const unpaidInvoicesForPaymentModal = useMemo(() => {
@@ -738,66 +781,100 @@ const Expenses = () => {
     }
   };
 
-  // --- MATRİS VE ANALİZ VERİLERİ (Sadece Gelen Fatura / Tahakkuk) ---
-  const getMatrixData = () => {
+  // --- MATRİS VE ANALİZ VERİLERİ (useMemo ile önbellekli, sadece gelen fatura / tahakkuk) ---
+  const currentMonth = new Date().getMonth() + 1;
+  const todayStr = todayISO();
+
+  const matrixRows = useMemo(() => {
     const filtered = invoiceExpenses.filter(e => e.year === selectedYear);
+    const byCat = new Map<string, number[]>();
+    const totals = new Map<string, number>();
+    for (const e of filtered) {
+      const mIdx = Math.max(0, Math.min(11, (Number(e.month) || 1) - 1));
+      const amt = Number(e.amount) || 0;
+      let arr = byCat.get(e.categoryId);
+      if (!arr) {
+        arr = Array(12).fill(0);
+        byCat.set(e.categoryId, arr);
+      }
+      arr[mIdx] += amt;
+      totals.set(e.categoryId, (totals.get(e.categoryId) || 0) + amt);
+    }
     return categories
-      .map(cat => {
-        const months = Array(12).fill(0);
-        let total = 0;
-        filtered.filter(e => e.categoryId === cat.id).forEach(e => {
-          const mIdx = Math.max(0, Math.min(11, (Number(e.month) || 1) - 1));
-          months[mIdx] += Number(e.amount) || 0;
-          total += Number(e.amount) || 0;
-        });
-        return { ...cat, months, total };
-      })
+      .map(cat => ({
+        ...cat,
+        months: byCat.get(cat.id) || Array(12).fill(0),
+        total: totals.get(cat.id) || 0,
+      }))
       .sort((a, b) => b.total - a.total);
-  };
+  }, [invoiceExpenses, categories, selectedYear]);
 
-  const getPieData = () =>
-    getMatrixData().filter(d => d.total > 0).map(d => ({ name: d.name, value: d.total }));
+  const pieData = useMemo(
+    () => matrixRows.filter(d => d.total > 0).map(d => ({ name: d.name, value: d.total })),
+    [matrixRows]
+  );
 
-  const getBarData = () => {
-    const result = [];
-    const currentExpenses = invoiceExpenses.filter(e => e.year === selectedYear);
-    const currentIncomes = transactions.filter(
-      t => t.year === selectedYear && (t.type === 'TAHSİLAT' || t.type === 'PAYMENT') && (t.status === 'APPROVED' || !t.status)
-    );
+  const totalExpenseYear = useMemo(
+    () => matrixRows.reduce((sum, item) => sum + item.total, 0),
+    [matrixRows]
+  );
 
-    for (let i = 0; i < 12; i++) {
-      const expense = currentExpenses.filter(e => e.month === i + 1).reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-      const income = currentIncomes.filter(t => t.month === i + 1).reduce((sum, t) => sum + (t.credit || 0), 0);
-      const shortName = new Date(2000, i, 1).toLocaleString('tr-TR', { month: 'short' });
-      const fullName = new Date(2000, i, 1).toLocaleString('tr-TR', { month: 'long' });
-      result.push({
+  const maxExpenseItem = matrixRows.length > 0 ? matrixRows[0] : null;
+
+  const thisMonthExpense = useMemo(
+    () =>
+      invoiceExpenses
+        .filter(e => e.year === selectedYear && e.month === currentMonth)
+        .reduce((sum, e) => sum + (Number(e.amount) || 0), 0),
+    [invoiceExpenses, selectedYear, currentMonth]
+  );
+
+  const currentIncomesYear = useMemo(
+    () =>
+      transactions.filter(
+        t =>
+          t.year === selectedYear &&
+          (t.type === TransactionType.PAYMENT || String(t.type) === 'PAYMENT') &&
+          (t.status === 'APPROVED' || !t.status)
+      ),
+    [transactions, selectedYear]
+  );
+
+  const totalIncomeYear = useMemo(
+    () => currentIncomesYear.reduce((sum, t) => sum + (t.credit || 0), 0),
+    [currentIncomesYear]
+  );
+
+  const netProfitYear = totalIncomeYear - totalExpenseYear;
+  const expenseRatioYear = totalIncomeYear > 0 ? Math.round((totalExpenseYear / totalIncomeYear) * 100) : 0;
+
+  const monthlyData = useMemo(() => {
+    const expByMonth = Array(12).fill(0);
+    for (const e of invoiceExpenses) {
+      if (e.year === selectedYear) {
+        const idx = Math.max(0, Math.min(11, (Number(e.month) || 1) - 1));
+        expByMonth[idx] += Number(e.amount) || 0;
+      }
+    }
+    const incByMonth = Array(12).fill(0);
+    for (const t of currentIncomesYear) {
+      const idx = Math.max(0, Math.min(11, (Number(t.month) || 1) - 1));
+      incByMonth[idx] += t.credit || 0;
+    }
+    return Array.from({ length: 12 }, (_, i) => {
+      const expense = expByMonth[i];
+      const income = incByMonth[i];
+      return {
         monthNum: i + 1,
-        name: shortName,
-        fullName,
+        name: new Date(2000, i, 1).toLocaleString('tr-TR', { month: 'short' }),
+        fullName: new Date(2000, i, 1).toLocaleString('tr-TR', { month: 'long' }),
         Gelir: income,
         Gider: expense,
         Net: income - expense,
         ratio: income > 0 ? Math.round((expense / income) * 100) : 0,
-      });
-    }
-    return result;
-  };
-
-  const matrixRows = getMatrixData();
-  const totalExpenseYear = matrixRows.reduce((sum, item) => sum + item.total, 0);
-  const maxExpenseItem = matrixRows.length > 0 ? matrixRows[0] : null;
-  const currentMonth = new Date().getMonth() + 1;
-  const thisMonthExpense = invoiceExpenses
-    .filter(e => e.year === selectedYear && e.month === currentMonth)
-    .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-
-  const currentIncomesYear = transactions.filter(
-    t => t.year === selectedYear && (t.type === 'TAHSİLAT' || t.type === 'PAYMENT') && (t.status === 'APPROVED' || !t.status)
-  );
-  const totalIncomeYear = currentIncomesYear.reduce((sum, t) => sum + (t.credit || 0), 0);
-  const netProfitYear = totalIncomeYear - totalExpenseYear;
-  const expenseRatioYear = totalIncomeYear > 0 ? Math.round((totalExpenseYear / totalIncomeYear) * 100) : 0;
-  const monthlyData = getBarData();
+      };
+    });
+  }, [invoiceExpenses, currentIncomesYear, selectedYear]);
 
   return (
     <div className="flex flex-col h-[calc(100vh-1rem)] space-y-3 animate-in fade-in duration-500 overflow-hidden">
@@ -844,38 +921,46 @@ const Expenses = () => {
       {/* --- CARİ TAKİP (GİDER CARİ & GELEN FATURA) --- */}
       {activeTab === 'CARI' && (
         <div className="flex flex-col gap-3 flex-1 min-h-0">
-          {/* ÜST 4 KPI KARTI */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 shrink-0">
-            <div className="bg-slate-800/90 px-4 py-3 rounded-xl border border-slate-700/80 shadow-md relative overflow-hidden">
-              <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Toplam Gelen Fatura</p>
-              <p className="text-lg xl:text-xl font-black font-mono text-rose-400 mt-0.5 tabular-nums">{formatCurrencyShort(accounting.globalInvoiced)}</p>
-              <p className="text-[10px] text-slate-500 mt-0.5">{invoiceExpenses.length} fatura / gider kaydı</p>
-              <FileText className="absolute right-3 bottom-2 w-9 h-9 text-rose-500/10 pointer-events-none" />
+          {/* ÜST KOMPAKT KPI ŞERİDİ */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 shrink-0">
+            <div className="bg-slate-800/90 px-3.5 py-2 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider truncate">Toplam Fatura</p>
+                <p className="text-base font-black font-mono text-rose-400 tabular-nums leading-tight">{formatCurrencyShort(accounting.globalInvoiced)}</p>
+              </div>
+              <span className="text-[10px] font-bold text-slate-400 bg-slate-900/70 px-2 py-0.5 rounded-full border border-slate-700/70 shrink-0">
+                {invoiceExpenses.length}
+              </span>
             </div>
 
-            <div className="bg-slate-800/90 px-4 py-3 rounded-xl border border-slate-700/80 shadow-md relative overflow-hidden">
-              <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Toplam Yapılan Ödeme</p>
-              <p className="text-lg xl:text-xl font-black font-mono text-emerald-400 mt-0.5 tabular-nums">{formatCurrencyShort(accounting.globalPaid)}</p>
-              <p className="text-[10px] text-slate-500 mt-0.5">Kapatılmış & kısmi ödemeler</p>
-              <CheckCircle2 className="absolute right-3 bottom-2 w-9 h-9 text-emerald-500/10 pointer-events-none" />
+            <div className="bg-slate-800/90 px-3.5 py-2 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider truncate">Toplam Ödenen</p>
+                <p className="text-base font-black font-mono text-emerald-400 tabular-nums leading-tight">{formatCurrencyShort(accounting.globalPaid)}</p>
+              </div>
+              <CheckCircle2 className="w-4 h-4 text-emerald-500/60 shrink-0" />
             </div>
 
-            <div className="bg-slate-800/90 px-4 py-3 rounded-xl border border-slate-700/80 shadow-md relative overflow-hidden">
-              <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Ödenecek Açık Bakiye</p>
-              <p className={`text-lg xl:text-xl font-black font-mono mt-0.5 tabular-nums ${accounting.globalBalance > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
-                {formatCurrencyShort(accounting.globalBalance)}
-              </p>
-              <p className="text-[10px] text-slate-500 mt-0.5">{accounting.debtorCategoryCount} borçlu gider carisi</p>
-              <Scale className="absolute right-3 bottom-2 w-9 h-9 text-amber-500/10 pointer-events-none" />
+            <div className="bg-slate-800/90 px-3.5 py-2 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider truncate">Açık Bakiye</p>
+                <p className={`text-base font-black font-mono tabular-nums leading-tight ${accounting.globalBalance > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                  {formatCurrencyShort(accounting.globalBalance)}
+                </p>
+              </div>
+              <span className="text-[10px] font-bold text-slate-400 bg-slate-900/70 px-2 py-0.5 rounded-full border border-slate-700/70 shrink-0 whitespace-nowrap">
+                {accounting.debtorCategoryCount} cari
+              </span>
             </div>
 
-            <div className="bg-slate-800/90 px-4 py-3 rounded-xl border border-slate-700/80 shadow-md relative overflow-hidden">
-              <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider">Bekleyen Fatura</p>
-              <p className={`text-lg xl:text-xl font-black font-mono mt-0.5 tabular-nums ${accounting.globalUnpaidInvoiceCount > 0 ? 'text-rose-400' : 'text-slate-200'}`}>
-                {accounting.globalUnpaidInvoiceCount}
-              </p>
-              <p className="text-[10px] text-slate-500 mt-0.5">Ödenmedi / Kısmi ödendi</p>
-              <Clock className="absolute right-3 bottom-2 w-9 h-9 text-blue-500/10 pointer-events-none" />
+            <div className="bg-slate-800/90 px-3.5 py-2 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider truncate">Bekleyen Fatura</p>
+                <p className={`text-base font-black font-mono tabular-nums leading-tight ${accounting.globalUnpaidInvoiceCount > 0 ? 'text-rose-400' : 'text-slate-200'}`}>
+                  {accounting.globalUnpaidInvoiceCount}
+                </p>
+              </div>
+              <Clock className={`w-4 h-4 shrink-0 ${accounting.globalUnpaidInvoiceCount > 0 ? 'text-rose-400/70' : 'text-slate-500/50'}`} />
             </div>
           </div>
 
@@ -1056,37 +1141,39 @@ const Expenses = () => {
                   </div>
                 </div>
 
-                {/* Seçili Cari Mini Özet + Filtreler */}
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 pt-2 border-t border-slate-700/60">
-                  <div className="flex items-center gap-4 text-xs flex-wrap">
-                    <div>
-                      <span className="text-slate-400 mr-1.5">Borç (Fatura):</span>
-                      <span className="font-mono font-bold text-rose-400 tabular-nums">{formatCurrency(selectedStats.totalInvoiced)}</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 mr-1.5">Ödenen:</span>
-                      <span className="font-mono font-bold text-emerald-400 tabular-nums">{formatCurrency(selectedStats.totalPaid)}</span>
-                    </div>
-                    <div>
-                      <span className="text-slate-400 mr-1.5">Kalan Bakiye:</span>
-                      <span className={`font-mono font-black tabular-nums ${selectedStats.balance > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                {/* Seçili Cari Mini Özet + Segmentli Filtreler */}
+                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2 pt-2 border-t border-slate-700/60">
+                  <div className="flex items-center gap-1 flex-wrap bg-slate-900/70 p-0.5 rounded-lg border border-slate-700/70 w-fit">
+                    {[
+                      { id: 'ALL' as const, label: 'Tümü', count: ledgerCounts.all, activeClass: 'bg-slate-700 text-white' },
+                      { id: 'INVOICE' as const, label: 'Faturalar', count: ledgerCounts.invoice, activeClass: 'bg-rose-600/80 text-white' },
+                      { id: 'PAYMENT' as const, label: 'Ödemeler', count: ledgerCounts.payment, activeClass: 'bg-emerald-600/80 text-white' },
+                      { id: 'UNPAID' as const, label: 'Açık Faturalar', count: ledgerCounts.unpaid, activeClass: 'bg-amber-600/90 text-white' },
+                    ].map(f => (
+                      <button
+                        key={f.id}
+                        onClick={() => setLedgerTypeFilter(f.id)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                          ledgerTypeFilter === f.id ? f.activeClass : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <span>{f.label}</span>
+                        <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${
+                          ledgerTypeFilter === f.id ? 'bg-black/25 text-white' : 'bg-slate-800 text-slate-400'
+                        }`}>
+                          {f.count}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="hidden 2xl:flex items-center gap-2 text-[11px] bg-slate-900/60 px-2.5 py-1 rounded-lg border border-slate-700/60">
+                      <span className="text-slate-400">Bakiye:</span>
+                      <span className={`font-mono font-bold tabular-nums ${selectedStats.balance > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
                         {formatCurrency(selectedStats.balance)}
                       </span>
                     </div>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <Filter className="w-3.5 h-3.5 text-slate-500 hidden sm:block" />
-                    <select
-                      value={ledgerTypeFilter}
-                      onChange={e => setLedgerTypeFilter(e.target.value as any)}
-                      className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-200 outline-none focus:border-blue-500"
-                    >
-                      <option value="ALL">Tüm Hareketler</option>
-                      <option value="INVOICE">Gelen Faturalar</option>
-                      <option value="PAYMENT">Ödemeler</option>
-                      <option value="UNPAID">Ödenmeyenler / Kısmi</option>
-                    </select>
                     <select
                       value={ledgerYearFilter}
                       onChange={e => setLedgerYearFilter(e.target.value)}
@@ -1104,7 +1191,7 @@ const Expenses = () => {
                         value={ledgerSearch}
                         onChange={e => setLedgerSearch(e.target.value)}
                         placeholder="Fatura no / açıklama..."
-                        className="bg-slate-900 border border-slate-700 rounded-lg pl-6 pr-2 py-1 text-[11px] text-white placeholder:text-slate-500 w-36 outline-none focus:border-blue-500"
+                        className="bg-slate-900 border border-slate-700 rounded-lg pl-6 pr-2 py-1 text-[11px] text-white placeholder:text-slate-500 w-40 outline-none focus:border-blue-500"
                       />
                     </div>
                   </div>
@@ -1113,44 +1200,59 @@ const Expenses = () => {
 
               {/* CARİ HAREKET TABLOSU */}
               <div className="flex-1 overflow-auto custom-scrollbar">
-                <table className="w-full text-left border-collapse text-xs min-w-[780px]">
+                <table className="w-full text-left border-collapse text-xs min-w-[820px]">
                   <thead className="bg-slate-900/95 text-[10px] uppercase tracking-wider text-slate-400 font-bold sticky top-0 z-10 border-b border-slate-700">
                     <tr>
-                      <th className="py-2.5 px-3 whitespace-nowrap">Fatura Tarihi</th>
-                      <th className="py-2.5 px-3 whitespace-nowrap">Ödeme Tarihi</th>
-                      {selectedCategoryId === 'ALL' && <th className="py-2.5 px-3">Cari</th>}
-                      <th className="py-2.5 px-3">İşlem &amp; Detay</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Borç (Fatura)</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">Ödeme</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">
-                        {selectedCategoryId === 'ALL' ? 'Durum' : 'Bakiye / Durum'}
-                      </th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap">İşlem</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap w-[108px]">Fatura Tarihi</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap w-[108px]">Ödeme Tarihi</th>
+                      {selectedCategoryId === 'ALL' && <th className="py-2.5 px-3 w-[150px]">Cari</th>}
+                      <th className="py-2.5 px-3">Açıklama / Belge</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap w-[112px]">Borç (Fatura)</th>
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap w-[112px]">Ödeme</th>
+                      <th className="py-2.5 px-3 text-center whitespace-nowrap w-[104px]">Durum</th>
+                      {selectedCategoryId !== 'ALL' && <th className="py-2.5 px-3 text-right whitespace-nowrap w-[112px]">Bakiye</th>}
+                      <th className="py-2.5 px-3 text-right whitespace-nowrap w-[104px]">İşlem</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-700/40">
-                    {ledgerRows.length === 0 ? (
+                    {displayedLedgerRows.length === 0 ? (
                       <tr>
-                        <td colSpan={selectedCategoryId === 'ALL' ? 8 : 7} className="py-16 text-center text-slate-500">
+                        <td colSpan={selectedCategoryId === 'ALL' ? 8 : 8} className="py-16 text-center text-slate-500">
                           Seçili filtreye uygun fatura veya ödeme hareketi bulunamadı.
                         </td>
                       </tr>
                     ) : (
-                      ledgerRows.map((row, idx) => {
+                      displayedLedgerRows.map((row, idx) => {
                         const exp = row.expense;
                         const status = row.derivedStatus;
+                        const isOverdue = !row.isPayment && status !== 'PAID' && Boolean(exp.dueDate) && exp.dueDate! < todayStr;
+                        const rowAccent = row.isPayment
+                          ? 'border-l-2 border-l-emerald-500/70'
+                          : status === 'PARTIAL'
+                            ? 'border-l-2 border-l-amber-400'
+                            : status === 'UNPAID'
+                              ? 'border-l-2 border-l-rose-500/80'
+                              : 'border-l-2 border-l-slate-700/60';
+
                         return (
                           <tr
                             key={exp.id}
-                            className={`transition-colors hover:bg-slate-700/40 ${idx % 2 === 0 ? 'bg-slate-800/30' : 'bg-slate-800/10'}`}
+                            className={`transition-colors hover:bg-slate-700/40 ${idx % 2 === 0 ? 'bg-slate-800/30' : 'bg-slate-800/10'} ${rowAccent}`}
                           >
                             {/* Fatura Tarihi */}
-                            <td className="py-2.5 px-3 font-mono text-[11px] whitespace-nowrap text-slate-200">
-                              {row.invoiceDate ? formatDateTR(row.invoiceDate) : <span className="text-slate-600">-</span>}
+                            <td className="py-2 px-3 whitespace-nowrap align-middle">
+                              <div className="font-mono text-[11px] text-slate-200">
+                                {row.invoiceDate ? formatDateTR(row.invoiceDate) : <span className="text-slate-600">-</span>}
+                              </div>
+                              {!row.isPayment && exp.dueDate && status !== 'PAID' && (
+                                <div className={`text-[9px] font-bold mt-0.5 whitespace-nowrap ${isOverdue ? 'text-rose-400' : 'text-amber-300/90'}`}>
+                                  {isOverdue ? `Vadesi Geçti (${formatDateTR(exp.dueDate)})` : `Vade: ${formatDateTR(exp.dueDate)}`}
+                                </div>
+                              )}
                             </td>
 
                             {/* Ödeme Tarihi */}
-                            <td className="py-2.5 px-3 font-mono text-[11px] whitespace-nowrap">
+                            <td className="py-2 px-3 font-mono text-[11px] whitespace-nowrap align-middle">
                               {row.isPayment ? (
                                 <span className="text-emerald-400 font-semibold">{formatDateTR(row.paymentDate)}</span>
                               ) : row.paymentDate ? (
@@ -1166,7 +1268,7 @@ const Expenses = () => {
 
                             {/* Cari Adı (Genel Ekstrede) */}
                             {selectedCategoryId === 'ALL' && (
-                              <td className="py-2.5 px-3 font-semibold text-slate-200 whitespace-nowrap max-w-[160px] truncate" title={row.categoryName}>
+                              <td className="py-2 px-3 font-semibold text-slate-200 whitespace-nowrap max-w-[150px] truncate align-middle" title={row.categoryName}>
                                 <button
                                   onClick={() => setSelectedCategoryId(exp.categoryId)}
                                   className="hover:text-blue-400 transition-colors text-left truncate max-w-full"
@@ -1176,46 +1278,39 @@ const Expenses = () => {
                               </td>
                             )}
 
-                            {/* İşlem & Detay */}
-                            <td className="py-2.5 px-3">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                {row.isPayment ? (
-                                  <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 uppercase tracking-wide">
-                                    Ödeme
-                                  </span>
-                                ) : (
-                                  <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 uppercase tracking-wide">
-                                    Gelen Fatura
-                                  </span>
-                                )}
+                            {/* Açıklama / Belge */}
+                            <td className="py-2 px-3 align-middle">
+                              <div className="text-[12px] text-slate-100 font-medium truncate max-w-[360px]" title={exp.description || ''}>
                                 {exp.invoiceNo && (
-                                  <span className="text-[10px] font-mono font-bold text-blue-300 bg-blue-500/10 border border-blue-500/25 px-1.5 py-0.5 rounded">
-                                    #{exp.invoiceNo}
-                                  </span>
+                                  <span className="font-mono font-bold text-blue-300 mr-1.5">#{exp.invoiceNo}</span>
                                 )}
+                                {exp.description
+                                  ? exp.description
+                                  : row.isPayment
+                                    ? (row.linkedInvoiceNo ? `Fatura #${row.linkedInvoiceNo} ödemesi` : 'Cari ödeme')
+                                    : <span className="text-slate-500 italic">Açıklama girilmemiş</span>}
+                              </div>
+                              <div className="flex items-center gap-1.5 mt-0.5">
+                                <span className={`text-[9px] font-bold px-1.5 py-0.2 rounded uppercase tracking-wide ${
+                                  row.isPayment
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-rose-500/15 text-rose-300'
+                                }`}>
+                                  {row.isPayment ? 'Ödeme' : 'Gelen Fatura'}
+                                </span>
                                 {exp.paymentMethod && (
-                                  <span className="text-[10px] text-slate-400 bg-slate-900/80 px-1.5 py-0.5 rounded border border-slate-700/70">
+                                  <span className="text-[9px] text-slate-400 bg-slate-900/70 px-1.5 py-0.2 rounded border border-slate-700/60">
                                     {exp.paymentMethod}
                                   </span>
                                 )}
-                                {!row.isPayment && exp.dueDate && status !== 'PAID' && (
-                                  <span className="text-[10px] text-amber-300/90 font-mono">
-                                    Vade: {formatDateTR(exp.dueDate)}
-                                  </span>
+                                {row.isPayment && row.linkedInvoiceNo && exp.description && !exp.description.includes(row.linkedInvoiceNo) && (
+                                  <span className="text-[9px] text-slate-500">Bağlı: #{row.linkedInvoiceNo}</span>
                                 )}
                               </div>
-                              {(exp.description || row.linkedInvoiceNo) && (
-                                <div className="text-[11px] text-slate-400 mt-0.5 truncate max-w-[340px]" title={exp.description}>
-                                  {exp.description || ''}
-                                  {row.isPayment && row.linkedInvoiceNo && !exp.description?.includes(row.linkedInvoiceNo) && (
-                                    <span className="text-slate-500 ml-1">(Fatura #{row.linkedInvoiceNo})</span>
-                                  )}
-                                </div>
-                              )}
                             </td>
 
                             {/* Borç (Fatura) */}
-                            <td className="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap tabular-nums">
+                            <td className="py-2 px-3 text-right font-mono font-bold whitespace-nowrap tabular-nums align-middle">
                               {row.debt > 0 ? (
                                 <span className="text-rose-400">{formatCurrency(row.debt)}</span>
                               ) : (
@@ -1224,7 +1319,7 @@ const Expenses = () => {
                             </td>
 
                             {/* Ödeme */}
-                            <td className="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap tabular-nums">
+                            <td className="py-2 px-3 text-right font-mono font-bold whitespace-nowrap tabular-nums align-middle">
                               {row.paid > 0 ? (
                                 <span className="text-emerald-400">{formatCurrency(row.paid)}</span>
                               ) : (
@@ -1232,39 +1327,49 @@ const Expenses = () => {
                               )}
                             </td>
 
-                            {/* Durum / Running Balance */}
-                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                              <div className="flex flex-col items-end gap-0.5">
-                                {selectedCategoryId !== 'ALL' && (
-                                  <span className={`font-mono text-[11px] font-bold tabular-nums ${
-                                    row.runningBalance > 0.01 ? 'text-amber-300' : 'text-slate-300'
-                                  }`}>
-                                    {formatCurrency(row.runningBalance)}
+                            {/* Durum */}
+                            <td className="py-2 px-3 text-center whitespace-nowrap align-middle">
+                              {!row.isPayment && status === 'PAID' && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                                  <CheckCircle2 className="w-2.5 h-2.5" /> Ödendi
+                                </span>
+                              )}
+                              {!row.isPayment && status === 'PARTIAL' && (
+                                <div className="inline-flex flex-col items-center">
+                                  <span
+                                    title={`Kalan: ${formatCurrency(row.remainingForInvoice || 0)}`}
+                                    className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                                  >
+                                    <AlertCircle className="w-2.5 h-2.5" /> Kısmi
                                   </span>
-                                )}
-                                {!row.isPayment && status === 'PAID' && (
-                                  <span className="inline-flex items-center gap-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
-                                    <CheckCircle2 className="w-2.5 h-2.5" /> Ödendi
+                                  <span className="text-[9px] text-amber-300/80 font-mono mt-0.5">
+                                    Kalan {formatCurrencyShort(row.remainingForInvoice || 0)}
                                   </span>
-                                )}
-                                {!row.isPayment && status === 'PARTIAL' && (
-                                  <span className="inline-flex items-center gap-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                                    <AlertCircle className="w-2.5 h-2.5" /> Kısmi (Kalan: {formatCurrencyShort(row.remainingForInvoice || 0)})
-                                  </span>
-                                )}
-                                {!row.isPayment && status === 'UNPAID' && (
-                                  <span className="inline-flex items-center gap-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30">
-                                    <Clock className="w-2.5 h-2.5" /> Ödenmedi
-                                  </span>
-                                )}
-                                {row.isPayment && (
-                                  <span className="text-[9px] text-emerald-400/80 font-semibold">Tahsilat / Ödeme</span>
-                                )}
-                              </div>
+                                </div>
+                              )}
+                              {!row.isPayment && status === 'UNPAID' && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                                  <Clock className="w-2.5 h-2.5" /> Ödenmedi
+                                </span>
+                              )}
+                              {row.isPayment && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                                  Ödeme
+                                </span>
+                              )}
                             </td>
 
+                            {/* Bakiye (Tekli cari ekstresinde) */}
+                            {selectedCategoryId !== 'ALL' && (
+                              <td className="py-2 px-3 text-right font-mono text-[11px] font-bold whitespace-nowrap tabular-nums align-middle">
+                                <span className={row.runningBalance > 0.01 ? 'text-amber-300' : 'text-slate-300'}>
+                                  {formatCurrency(row.runningBalance)}
+                                </span>
+                              </td>
+                            )}
+
                             {/* İşlemler */}
-                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <td className="py-2 px-3 text-right whitespace-nowrap align-middle">
                               <div className="inline-flex items-center gap-1">
                                 {!row.isPayment && status !== 'PAID' && (
                                   <button
@@ -1303,8 +1408,58 @@ const Expenses = () => {
                       })
                     )}
                   </tbody>
+                  {ledgerRows.length > 0 && (
+                    <tfoot className="bg-slate-900/95 sticky bottom-0 z-10 border-t-2 border-slate-700 text-[11px] font-mono">
+                      <tr>
+                        <td
+                          colSpan={selectedCategoryId === 'ALL' ? 4 : 3}
+                          className="py-2 px-3 font-sans font-bold text-slate-300"
+                        >
+                          Filtre Toplamı <span className="text-slate-500 font-normal">({ledgerRows.length} kayıt)</span>
+                        </td>
+                        <td className="py-2 px-3 text-right font-bold text-rose-400 tabular-nums whitespace-nowrap">
+                          {formatCurrency(filteredTotals.totalDebt)}
+                        </td>
+                        <td className="py-2 px-3 text-right font-bold text-emerald-400 tabular-nums whitespace-nowrap">
+                          {formatCurrency(filteredTotals.totalPaid)}
+                        </td>
+                        <td
+                          colSpan={selectedCategoryId === 'ALL' ? 2 : 3}
+                          className="py-2 px-3 text-right whitespace-nowrap"
+                        >
+                          <span className="font-sans text-[10px] text-slate-400 mr-1.5">Net Fark:</span>
+                          <span className={`font-black tabular-nums ${filteredTotals.netDiff > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                            {formatCurrency(filteredTotals.netDiff)}
+                          </span>
+                        </td>
+                      </tr>
+                    </tfoot>
+                  )}
                 </table>
               </div>
+
+              {/* SAYFALAMA / DAHA FAZLA GÖSTER */}
+              {ledgerRows.length > visibleLimit && (
+                <div className="px-3.5 py-2 border-t border-slate-700/80 bg-slate-900/70 flex items-center justify-between gap-2 shrink-0 text-xs">
+                  <span className="text-slate-400 text-[11px]">
+                    <span className="font-mono font-bold text-slate-200">{displayedLedgerRows.length}</span> / <span className="font-mono font-bold text-slate-200">{ledgerRows.length}</span> kayıt gösteriliyor
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setVisibleLimit(l => l + 60)}
+                      className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-[11px] font-bold transition-colors"
+                    >
+                      Daha Fazla Göster (+60)
+                    </button>
+                    <button
+                      onClick={() => setVisibleLimit(ledgerRows.length)}
+                      className="px-3 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600/40 text-blue-300 border border-blue-500/30 text-[11px] font-bold transition-colors"
+                    >
+                      Tümünü Göster
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1471,14 +1626,14 @@ const Expenses = () => {
                 <h3 className="text-sm font-bold text-slate-200 flex items-center gap-2">
                   <PieIcon className="w-4 h-4 text-purple-400" /> Gider Dağılımı ({selectedYear})
                 </h3>
-                {getPieData().length > 0 && (
+                {pieData.length > 0 && (
                   <span className="text-xs text-slate-400 font-mono">
-                    {getPieData().length} Cari • {formatCurrencyShort(totalExpenseYear)}
+                    {pieData.length} Cari • {formatCurrencyShort(totalExpenseYear)}
                   </span>
                 )}
               </div>
 
-              {getPieData().length === 0 ? (
+              {pieData.length === 0 ? (
                 <div className="flex-1 flex flex-col items-center justify-center text-slate-500 text-xs gap-2">
                   <PieIcon className="w-10 h-10 opacity-20" />
                   <span>Bu yıla ait gider verisi bulunamadı.</span>
@@ -1488,8 +1643,8 @@ const Expenses = () => {
                   <div className="w-full sm:w-1/2 h-44 sm:h-full relative flex items-center justify-center">
                     <ResponsiveContainer width="100%" height="100%">
                       <PieChart>
-                        <Pie data={getPieData()} cx="50%" cy="50%" innerRadius={50} outerRadius={75} paddingAngle={3} dataKey="value">
-                          {getPieData().map((_, index) => (
+                        <Pie data={pieData} cx="50%" cy="50%" innerRadius={50} outerRadius={75} paddingAngle={3} dataKey="value">
+                          {pieData.map((_, index) => (
                             <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} stroke="#1e293b" strokeWidth={1} />
                           ))}
                         </Pie>
@@ -1506,7 +1661,7 @@ const Expenses = () => {
                   </div>
 
                   <div className="w-full sm:w-1/2 h-full overflow-y-auto custom-scrollbar space-y-2 pr-1">
-                    {getPieData().map((item, index) => {
+                    {pieData.map((item, index) => {
                       const color = COLORS[index % COLORS.length];
                       const percent = totalExpenseYear > 0 ? ((item.value / totalExpenseYear) * 100).toFixed(1) : '0';
                       return (
