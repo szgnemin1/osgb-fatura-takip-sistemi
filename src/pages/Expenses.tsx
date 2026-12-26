@@ -80,11 +80,11 @@ const Expenses = () => {
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
 
-  const [activeTab, setActiveTab] = useState<'CARI' | 'MATRIX' | 'REPORT'>('CARI');
+  const [activeTab, setActiveTab] = useState<'CARI' | 'REPORT'>('CARI');
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
 
   // Cari Takip State
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('ALL');
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('');
   const [cariSearch, setCariSearch] = useState('');
   const [cariFilter, setCariFilter] = useState<'ALL' | 'DEBTOR'>('ALL');
   const [newCatName, setNewCatName] = useState('');
@@ -296,21 +296,22 @@ const Expenses = () => {
       });
   }, [categories, cariSearch, cariFilter, accounting.categoryStats]);
 
-  const selectedCategory = selectedCategoryId === 'ALL'
-    ? null
-    : accounting.categoryMap.get(selectedCategoryId) || null;
+  // Seçili cari silinmişse veya henüz seçilmemişse ilk uygun cariyi otomatik seç
+  useEffect(() => {
+    if (categories.length === 0) {
+      if (selectedCategoryId !== '') setSelectedCategoryId('');
+      return;
+    }
+    const exists = categories.some(c => c.id === selectedCategoryId);
+    if (!exists) {
+      const next = filteredCategories[0] || categories[0];
+      if (next) setSelectedCategoryId(next.id);
+    }
+  }, [categories, filteredCategories, selectedCategoryId]);
+
+  const selectedCategory = accounting.categoryMap.get(selectedCategoryId) || null;
 
   const selectedStats = useMemo(() => {
-    if (selectedCategoryId === 'ALL') {
-      return {
-        totalInvoiced: accounting.globalInvoiced,
-        totalPaid: accounting.globalPaid,
-        balance: accounting.globalBalance,
-        invoiceCount: invoiceExpenses.length,
-        paymentCount: expenses.length - invoiceExpenses.length,
-        unpaidCount: accounting.globalUnpaidInvoiceCount,
-      };
-    }
     return accounting.categoryStats.get(selectedCategoryId) || {
       totalInvoiced: 0,
       totalPaid: 0,
@@ -319,12 +320,11 @@ const Expenses = () => {
       paymentCount: 0,
       unpaidCount: 0,
     };
-  }, [selectedCategoryId, accounting, invoiceExpenses.length, expenses.length]);
+  }, [selectedCategoryId, accounting]);
 
-    const allScopedRows = useMemo(() => {
-    const scoped = selectedCategoryId === 'ALL'
-      ? expenses
-      : expenses.filter(e => e.categoryId === selectedCategoryId);
+  const allScopedRows = useMemo(() => {
+    if (!selectedCategoryId) return [];
+    const scoped = expenses.filter(e => e.categoryId === selectedCategoryId);
 
     const chronological = [...scoped].sort((a, b) => {
       const dateA = (isPaymentEntry(a) ? (a.paymentDate || a.date) : (a.invoiceDate || a.date)) || '';
@@ -503,7 +503,7 @@ const Expenses = () => {
     const name = accounting.categoryMap.get(id)?.name || 'Bu cari';
     if (window.confirm(`"${name}" gider carisini ve ilişkili tüm fatura/ödeme geçmişini silmek istediğinize emin misiniz?`)) {
       db.deleteExpenseCategory(id);
-      if (selectedCategoryId === id) setSelectedCategoryId('ALL');
+      if (selectedCategoryId === id) setSelectedCategoryId('');
     }
   };
 
@@ -511,7 +511,7 @@ const Expenses = () => {
   const openNewInvoiceModal = (defaultCatId?: string) => {
     setEditingInvoice(null);
     setInvoiceForm({
-      categoryId: defaultCatId || (selectedCategoryId !== 'ALL' ? selectedCategoryId : ''),
+      categoryId: defaultCatId || selectedCategoryId || (categories[0]?.id || ''),
       invoiceDate: todayISO(),
       dueDate: '',
       invoiceNo: '',
@@ -689,7 +689,7 @@ const Expenses = () => {
   const openNewPaymentModal = (opts?: { categoryId?: string; linkedInvoiceId?: string; amount?: number; description?: string }) => {
     setEditingPayment(null);
     setPaymentForm({
-      categoryId: opts?.categoryId || (selectedCategoryId !== 'ALL' ? selectedCategoryId : ''),
+      categoryId: opts?.categoryId || selectedCategoryId || (categories[0]?.id || ''),
       paymentDate: todayISO(),
       amount: opts?.amount !== undefined ? String(Number(opts.amount.toFixed(2))) : '',
       paymentMethod: 'Havale / EFT',
@@ -877,42 +877,41 @@ const Expenses = () => {
   }, [invoiceExpenses, currentIncomesYear, selectedYear]);
 
   return (
-    <div className="flex flex-col h-[calc(100vh-1rem)] space-y-3 animate-in fade-in duration-500 overflow-hidden">
+    <div className="flex flex-col h-full max-h-full gap-2.5 animate-in fade-in duration-500 overflow-hidden">
 
       {/* COMPACT HEADER */}
-      <header className="flex flex-row justify-between items-center bg-slate-900/50 px-4 py-2 rounded-xl border border-slate-800 backdrop-blur-sm shrink-0">
-        <div className="flex items-center gap-4">
-          <h2 className="text-xl font-bold text-slate-100 flex items-center gap-2">
-            <div className="p-1.5 bg-rose-500/20 rounded-lg text-rose-500"><Wallet className="w-5 h-5" /></div>
+      <header className="flex flex-row justify-between items-center bg-slate-900/50 px-3.5 py-2 rounded-xl border border-slate-800 backdrop-blur-sm shrink-0">
+        <div className="flex items-center gap-3">
+          <h2 className="text-base sm:text-lg font-bold text-slate-100 flex items-center gap-2">
+            <div className="p-1.5 bg-rose-500/20 rounded-lg text-rose-500"><Wallet className="w-4 h-4 sm:w-5 sm:h-5" /></div>
             Gider Cari Takibi
           </h2>
 
-          {activeTab !== 'CARI' && (
-            <div className="flex items-center gap-2 bg-slate-800 px-3 py-1 rounded-lg border border-slate-700">
+          {activeTab === 'REPORT' && (
+            <div className="flex items-center gap-2 bg-slate-800 px-2.5 py-1 rounded-lg border border-slate-700">
               <button onClick={() => setSelectedYear(y => y - 1)} className="hover:text-white text-slate-400"><ChevronLeft className="w-4 h-4" /></button>
-              <span className="text-sm font-bold text-white tabular-nums">{selectedYear}</span>
+              <span className="text-xs sm:text-sm font-bold text-white tabular-nums">{selectedYear}</span>
               <button onClick={() => setSelectedYear(y => y + 1)} className="hover:text-white text-slate-400"><ChevronRight className="w-4 h-4" /></button>
             </div>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {[
             { id: 'CARI', label: 'Cari Takip', icon: Building2 },
-            { id: 'MATRIX', label: 'Tablo', icon: CalendarDays },
             { id: 'REPORT', label: 'Analiz', icon: PieIcon },
           ].map(tab => (
             <button
               key={tab.id}
-              onClick={() => setActiveTab(tab.id as 'CARI' | 'MATRIX' | 'REPORT')}
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
+              onClick={() => setActiveTab(tab.id as 'CARI' | 'REPORT')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${
                 activeTab === tab.id
                   ? 'bg-slate-800 text-white shadow-sm ring-1 ring-slate-700'
                   : 'text-slate-500 hover:text-slate-300'
               }`}
             >
               <tab.icon className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">{tab.label}</span>
+              <span>{tab.label}</span>
             </button>
           ))}
         </div>
@@ -920,31 +919,31 @@ const Expenses = () => {
 
       {/* --- CARİ TAKİP (GİDER CARİ & GELEN FATURA) --- */}
       {activeTab === 'CARI' && (
-        <div className="flex flex-col gap-3 flex-1 min-h-0">
+        <div className="flex flex-col gap-2.5 flex-1 min-h-0 overflow-hidden">
           {/* ÜST KOMPAKT KPI ŞERİDİ */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 shrink-0">
-            <div className="bg-slate-800/90 px-3.5 py-2 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
+            <div className="bg-slate-800/90 px-3 py-1.5 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider truncate">Toplam Fatura</p>
-                <p className="text-base font-black font-mono text-rose-400 tabular-nums leading-tight">{formatCurrencyShort(accounting.globalInvoiced)}</p>
+                <p className="text-sm sm:text-base font-black font-mono text-rose-400 tabular-nums leading-tight">{formatCurrencyShort(accounting.globalInvoiced)}</p>
               </div>
               <span className="text-[10px] font-bold text-slate-400 bg-slate-900/70 px-2 py-0.5 rounded-full border border-slate-700/70 shrink-0">
                 {invoiceExpenses.length}
               </span>
             </div>
 
-            <div className="bg-slate-800/90 px-3.5 py-2 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
+            <div className="bg-slate-800/90 px-3 py-1.5 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider truncate">Toplam Ödenen</p>
-                <p className="text-base font-black font-mono text-emerald-400 tabular-nums leading-tight">{formatCurrencyShort(accounting.globalPaid)}</p>
+                <p className="text-sm sm:text-base font-black font-mono text-emerald-400 tabular-nums leading-tight">{formatCurrencyShort(accounting.globalPaid)}</p>
               </div>
               <CheckCircle2 className="w-4 h-4 text-emerald-500/60 shrink-0" />
             </div>
 
-            <div className="bg-slate-800/90 px-3.5 py-2 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
+            <div className="bg-slate-800/90 px-3 py-1.5 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider truncate">Açık Bakiye</p>
-                <p className={`text-base font-black font-mono tabular-nums leading-tight ${accounting.globalBalance > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
+                <p className={`text-sm sm:text-base font-black font-mono tabular-nums leading-tight ${accounting.globalBalance > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
                   {formatCurrencyShort(accounting.globalBalance)}
                 </p>
               </div>
@@ -953,10 +952,10 @@ const Expenses = () => {
               </span>
             </div>
 
-            <div className="bg-slate-800/90 px-3.5 py-2 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
+            <div className="bg-slate-800/90 px-3 py-1.5 rounded-xl border border-slate-700/80 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-[10px] text-slate-400 uppercase font-bold tracking-wider truncate">Bekleyen Fatura</p>
-                <p className={`text-base font-black font-mono tabular-nums leading-tight ${accounting.globalUnpaidInvoiceCount > 0 ? 'text-rose-400' : 'text-slate-200'}`}>
+                <p className={`text-sm sm:text-base font-black font-mono tabular-nums leading-tight ${accounting.globalUnpaidInvoiceCount > 0 ? 'text-rose-400' : 'text-slate-200'}`}>
                   {accounting.globalUnpaidInvoiceCount}
                 </p>
               </div>
@@ -965,10 +964,10 @@ const Expenses = () => {
           </div>
 
           {/* ANA 2 SÜTUNLU CARİ DÜZEN */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-1 min-h-0">
+          <div className="flex flex-col lg:flex-row gap-2.5 flex-1 min-h-0 overflow-hidden">
 
             {/* SOL PANEL: GİDER CARİLERİ */}
-            <div className="lg:col-span-4 xl:col-span-3 bg-slate-800 border border-slate-700 rounded-xl flex flex-col min-h-0 shadow-lg overflow-hidden">
+            <div className="w-full lg:w-56 xl:w-64 shrink-0 max-h-48 lg:max-h-none bg-slate-800 border border-slate-700 rounded-xl flex flex-col min-h-0 shadow-lg overflow-hidden">
               <div className="p-3 border-b border-slate-700 bg-slate-900/60 space-y-2 shrink-0">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
@@ -1019,31 +1018,9 @@ const Expenses = () => {
                 </form>
               </div>
 
-              <div className="flex-1 overflow-y-auto custom-scrollbar divide-y divide-slate-700/40">
-                {/* Tüm Cariler (Genel Ekstre) */}
-                <button
-                  onClick={() => setSelectedCategoryId('ALL')}
-                  className={`w-full text-left px-3 py-2.5 flex items-center justify-between gap-2 transition-colors ${
-                    selectedCategoryId === 'ALL'
-                      ? 'bg-blue-600/20 border-l-4 border-blue-500'
-                      : 'hover:bg-slate-700/40 border-l-4 border-transparent'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-white truncate">Tüm Cariler (Genel Ekstre)</div>
-                    <div className="text-[10px] text-slate-400">{invoiceExpenses.length} fatura</div>
-                  </div>
-                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                    accounting.globalBalance > 0.01
-                      ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                      : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                  }`}>
-                    {formatCurrencyShort(accounting.globalBalance)}
-                  </span>
-                </button>
-
+              <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden custom-scrollbar divide-y divide-slate-700/40">
                 {filteredCategories.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">Eşleşen gider carisi bulunamadı.</div>
+                  <div className="p-5 text-center text-xs text-slate-500">Eşleşen gider carisi bulunamadı.</div>
                 ) : (
                   filteredCategories.map(cat => {
                     const st = accounting.categoryStats.get(cat.id);
@@ -1053,7 +1030,7 @@ const Expenses = () => {
                       <button
                         key={cat.id}
                         onClick={() => setSelectedCategoryId(cat.id)}
-                        className={`w-full text-left px-3 py-2.5 flex items-center justify-between gap-2 transition-colors ${
+                        className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2 transition-colors ${
                           isSelected
                             ? 'bg-blue-600/20 border-l-4 border-blue-500'
                             : 'hover:bg-slate-700/40 border-l-4 border-transparent'
@@ -1070,7 +1047,7 @@ const Expenses = () => {
                             )}
                           </div>
                         </div>
-                        <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full shrink-0 tabular-nums ${
+                        <span className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full shrink-0 tabular-nums ${
                           bal > 0.01
                             ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
                             : bal < -0.01
@@ -1087,15 +1064,15 @@ const Expenses = () => {
             </div>
 
             {/* SAĞ PANEL: SEÇİLİ CARİ EKSTRESİ */}
-            <div className="lg:col-span-8 xl:col-span-9 bg-slate-800 border border-slate-700 rounded-xl flex flex-col min-h-0 shadow-lg overflow-hidden">
+            <div className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-xl flex flex-col min-h-0 shadow-lg overflow-hidden">
 
               {/* Ekstre Başlık ve Aksiyonlar */}
-              <div className="p-3.5 border-b border-slate-700 bg-slate-900/60 shrink-0 space-y-3">
-                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+              <div className="px-3.5 py-2.5 border-b border-slate-700 bg-slate-900/60 shrink-0 space-y-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-base font-bold text-white truncate">
-                        {selectedCategory ? selectedCategory.name : 'Tüm Gider Carileri — Genel Ekstre'}
+                      <h3 className="text-sm sm:text-base font-bold text-white truncate">
+                        {selectedCategory ? selectedCategory.name : 'Gider Carisi Seçin'}
                       </h3>
                       {selectedCategory && (
                         <>
@@ -1117,7 +1094,7 @@ const Expenses = () => {
                       )}
                     </div>
                     {selectedCategory && (selectedCategory.taxNumber || selectedCategory.phone || selectedCategory.iban) && (
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-400 mt-1">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-400 mt-0.5">
                         {selectedCategory.taxNumber && <span className="flex items-center gap-1"><Hash className="w-3 h-3 text-slate-500" />VKN: {selectedCategory.taxNumber}</span>}
                         {selectedCategory.phone && <span className="flex items-center gap-1"><Phone className="w-3 h-3 text-slate-500" />{selectedCategory.phone}</span>}
                         {selectedCategory.iban && <span className="flex items-center gap-1 font-mono"><CreditCard className="w-3 h-3 text-slate-500" />{selectedCategory.iban}</span>}
@@ -1125,40 +1102,42 @@ const Expenses = () => {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       onClick={() => openNewInvoiceModal()}
-                      className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md active:scale-[0.98] transition-all"
+                      disabled={!selectedCategory}
+                      className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-[11px] sm:text-xs font-bold flex items-center gap-1.5 shadow-md active:scale-[0.98] transition-all whitespace-nowrap"
                     >
-                      <FileText className="w-4 h-4" /> Gelen Fatura İşle
+                      <FileText className="w-3.5 h-3.5" /> Gelen Fatura İşle
                     </button>
                     <button
                       onClick={() => openNewPaymentModal()}
-                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md active:scale-[0.98] transition-all"
+                      disabled={!selectedCategory}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-[11px] sm:text-xs font-bold flex items-center gap-1.5 shadow-md active:scale-[0.98] transition-all whitespace-nowrap"
                     >
-                      <Banknote className="w-4 h-4" /> Ödeme Yap
+                      <Banknote className="w-3.5 h-3.5" /> Ödeme Yap
                     </button>
                   </div>
                 </div>
 
-                {/* Seçili Cari Mini Özet + Segmentli Filtreler */}
+                {/* Segmentli Filtreler */}
                 <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2 pt-2 border-t border-slate-700/60">
                   <div className="flex items-center gap-1 flex-wrap bg-slate-900/70 p-0.5 rounded-lg border border-slate-700/70 w-fit">
                     {[
                       { id: 'ALL' as const, label: 'Tümü', count: ledgerCounts.all, activeClass: 'bg-slate-700 text-white' },
                       { id: 'INVOICE' as const, label: 'Faturalar', count: ledgerCounts.invoice, activeClass: 'bg-rose-600/80 text-white' },
                       { id: 'PAYMENT' as const, label: 'Ödemeler', count: ledgerCounts.payment, activeClass: 'bg-emerald-600/80 text-white' },
-                      { id: 'UNPAID' as const, label: 'Açık Faturalar', count: ledgerCounts.unpaid, activeClass: 'bg-amber-600/90 text-white' },
+                      { id: 'UNPAID' as const, label: 'Açık', count: ledgerCounts.unpaid, activeClass: 'bg-amber-600/90 text-white' },
                     ].map(f => (
                       <button
                         key={f.id}
                         onClick={() => setLedgerTypeFilter(f.id)}
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                        className={`px-2 py-1 rounded-md text-[10px] sm:text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap ${
                           ledgerTypeFilter === f.id ? f.activeClass : 'text-slate-400 hover:text-slate-200'
                         }`}
                       >
                         <span>{f.label}</span>
-                        <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full ${
+                        <span className={`text-[10px] font-mono px-1.5 rounded-full ${
                           ledgerTypeFilter === f.id ? 'bg-black/25 text-white' : 'bg-slate-800 text-slate-400'
                         }`}>
                           {f.count}
@@ -1167,8 +1146,8 @@ const Expenses = () => {
                     ))}
                   </div>
 
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <div className="hidden 2xl:flex items-center gap-2 text-[11px] bg-slate-900/60 px-2.5 py-1 rounded-lg border border-slate-700/60">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <div className="flex items-center gap-1.5 text-[11px] bg-slate-900/60 px-2 py-1 rounded-lg border border-slate-700/60 whitespace-nowrap">
                       <span className="text-slate-400">Bakiye:</span>
                       <span className={`font-mono font-bold tabular-nums ${selectedStats.balance > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
                         {formatCurrency(selectedStats.balance)}
@@ -1184,41 +1163,46 @@ const Expenses = () => {
                         <option key={y} value={String(y)}>{y}</option>
                       ))}
                     </select>
-                    <div className="relative">
+                    <div className="relative flex-1 sm:flex-none">
                       <Search className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
                       <input
                         type="text"
                         value={ledgerSearch}
                         onChange={e => setLedgerSearch(e.target.value)}
-                        placeholder="Fatura no / açıklama..."
-                        className="bg-slate-900 border border-slate-700 rounded-lg pl-6 pr-2 py-1 text-[11px] text-white placeholder:text-slate-500 w-40 outline-none focus:border-blue-500"
+                        placeholder="Fatura no / ara..."
+                        className="bg-slate-900 border border-slate-700 rounded-lg pl-6 pr-2 py-1 text-[11px] text-white placeholder:text-slate-500 w-full sm:w-36 outline-none focus:border-blue-500"
                       />
                     </div>
                   </div>
                 </div>
               </div>
 
-              {/* CARİ HAREKET TABLOSU */}
-              <div className="flex-1 overflow-auto custom-scrollbar">
-                <table className="w-full text-left border-collapse text-xs min-w-[820px]">
-                  <thead className="bg-slate-900/95 text-[10px] uppercase tracking-wider text-slate-400 font-bold sticky top-0 z-10 border-b border-slate-700">
+              {/* CARİ HAREKET TABLOSU (Yatay kaydırma YOK, yalnızca dikey kaydırma) */}
+              <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden custom-scrollbar">
+                <table className="w-full table-fixed text-left border-collapse text-[10px] sm:text-[11px] xl:text-xs">
+                  <thead className="bg-slate-900/95 text-[9px] sm:text-[10px] uppercase tracking-wide text-slate-400 font-bold sticky top-0 z-10 border-b border-slate-700">
                     <tr>
-                      <th className="py-2.5 px-3 whitespace-nowrap w-[108px]">Fatura Tarihi</th>
-                      <th className="py-2.5 px-3 whitespace-nowrap w-[108px]">Ödeme Tarihi</th>
-                      {selectedCategoryId === 'ALL' && <th className="py-2.5 px-3 w-[150px]">Cari</th>}
-                      <th className="py-2.5 px-3">Açıklama / Belge</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap w-[112px]">Borç (Fatura)</th>
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap w-[112px]">Ödeme</th>
-                      <th className="py-2.5 px-3 text-center whitespace-nowrap w-[104px]">Durum</th>
-                      {selectedCategoryId !== 'ALL' && <th className="py-2.5 px-3 text-right whitespace-nowrap w-[112px]">Bakiye</th>}
-                      <th className="py-2.5 px-3 text-right whitespace-nowrap w-[104px]">İşlem</th>
+                      <th className="py-2 px-1.5 sm:px-2.5 w-[15%]">Fatura No</th>
+                      <th className="py-2 px-1.5 sm:px-2 w-[12%]">Fatura Tarihi</th>
+                      <th className="py-2 px-1.5 sm:px-2 w-[14%] text-right leading-tight">Fatura Borç Tutarı</th>
+                      <th className="py-2 px-1.5 sm:px-2 w-[12%]">Ödeme Tarihi</th>
+                      <th className="py-2 px-1.5 sm:px-2 w-[14%] text-right leading-tight">Ödeme Tutarı</th>
+                      <th className="py-2 px-1 sm:px-2 w-[10%] text-center">Durum</th>
+                      <th className="py-2 px-1.5 sm:px-2 w-[13%] text-right">Bakiye</th>
+                      <th className="py-2 px-1.5 sm:px-2 w-[10%] text-right">İşlem</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-700/40">
-                    {displayedLedgerRows.length === 0 ? (
+                    {!selectedCategory ? (
                       <tr>
-                        <td colSpan={selectedCategoryId === 'ALL' ? 8 : 8} className="py-16 text-center text-slate-500">
-                          Seçili filtreye uygun fatura veya ödeme hareketi bulunamadı.
+                        <td colSpan={8} className="py-12 text-center text-slate-500">
+                          Soldaki alandan yeni bir gider carisi ekleyin.
+                        </td>
+                      </tr>
+                    ) : displayedLedgerRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-12 text-center text-slate-500">
+                          Bu caride seçili filtreye uygun fatura veya ödeme hareketi bulunamadı.
                         </td>
                       </tr>
                     ) : (
@@ -1234,83 +1218,53 @@ const Expenses = () => {
                               ? 'border-l-2 border-l-rose-500/80'
                               : 'border-l-2 border-l-slate-700/60';
 
+                        const fullTitle = [
+                          exp.invoiceNo ? `#${exp.invoiceNo}` : '',
+                          exp.description || '',
+                          exp.paymentMethod || '',
+                          row.linkedInvoiceNo ? `Bağlı: #${row.linkedInvoiceNo}` : '',
+                        ].filter(Boolean).join(' • ');
+
                         return (
                           <tr
                             key={exp.id}
+                            title={fullTitle}
                             className={`transition-colors hover:bg-slate-700/40 ${idx % 2 === 0 ? 'bg-slate-800/30' : 'bg-slate-800/10'} ${rowAccent}`}
                           >
-                            {/* Fatura Tarihi */}
-                            <td className="py-2 px-3 whitespace-nowrap align-middle">
-                              <div className="font-mono text-[11px] text-slate-200">
-                                {row.invoiceDate ? formatDateTR(row.invoiceDate) : <span className="text-slate-600">-</span>}
+                            {/* 1. Fatura No */}
+                            <td className="py-2 px-1.5 sm:px-2.5 align-middle min-w-0">
+                              <div className="truncate font-mono font-bold text-slate-100">
+                                {exp.invoiceNo ? (
+                                  <span className="text-blue-300">#{exp.invoiceNo}</span>
+                                ) : row.isPayment ? (
+                                  <span className="text-emerald-300 font-sans text-[10px]">
+                                    {row.linkedInvoiceNo ? `#${row.linkedInvoiceNo}` : 'Ödeme'}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-500">-</span>
+                                )}
                               </div>
-                              {!row.isPayment && exp.dueDate && status !== 'PAID' && (
-                                <div className={`text-[9px] font-bold mt-0.5 whitespace-nowrap ${isOverdue ? 'text-rose-400' : 'text-amber-300/90'}`}>
-                                  {isOverdue ? `Vadesi Geçti (${formatDateTR(exp.dueDate)})` : `Vade: ${formatDateTR(exp.dueDate)}`}
+                              {(exp.description || exp.paymentMethod) && (
+                                <div className="truncate text-[9px] text-slate-400 leading-tight mt-0.5">
+                                  {exp.description || exp.paymentMethod}
                                 </div>
                               )}
                             </td>
 
-                            {/* Ödeme Tarihi */}
-                            <td className="py-2 px-3 font-mono text-[11px] whitespace-nowrap align-middle">
-                              {row.isPayment ? (
-                                <span className="text-emerald-400 font-semibold">{formatDateTR(row.paymentDate)}</span>
-                              ) : row.paymentDate ? (
-                                <span className={status === 'PAID' ? 'text-emerald-400' : 'text-amber-300'}>
-                                  {formatDateTR(row.paymentDate)}
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-sans font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 rounded">
-                                  <Clock className="w-2.5 h-2.5" /> Bekliyor
-                                </span>
+                            {/* 2. Fatura Tarihi */}
+                            <td className="py-2 px-1.5 sm:px-2 align-middle min-w-0">
+                              <div className="font-mono text-slate-200 truncate">
+                                {row.invoiceDate ? formatDateTR(row.invoiceDate) : <span className="text-slate-600">-</span>}
+                              </div>
+                              {!row.isPayment && exp.dueDate && status !== 'PAID' && (
+                                <div className={`text-[9px] font-bold leading-tight truncate mt-0.5 ${isOverdue ? 'text-rose-400' : 'text-amber-300/90'}`}>
+                                  {isOverdue ? 'Vadesi Geçti' : `Vade ${formatDateTR(exp.dueDate)}`}
+                                </div>
                               )}
                             </td>
 
-                            {/* Cari Adı (Genel Ekstrede) */}
-                            {selectedCategoryId === 'ALL' && (
-                              <td className="py-2 px-3 font-semibold text-slate-200 whitespace-nowrap max-w-[150px] truncate align-middle" title={row.categoryName}>
-                                <button
-                                  onClick={() => setSelectedCategoryId(exp.categoryId)}
-                                  className="hover:text-blue-400 transition-colors text-left truncate max-w-full"
-                                >
-                                  {row.categoryName}
-                                </button>
-                              </td>
-                            )}
-
-                            {/* Açıklama / Belge */}
-                            <td className="py-2 px-3 align-middle">
-                              <div className="text-[12px] text-slate-100 font-medium truncate max-w-[360px]" title={exp.description || ''}>
-                                {exp.invoiceNo && (
-                                  <span className="font-mono font-bold text-blue-300 mr-1.5">#{exp.invoiceNo}</span>
-                                )}
-                                {exp.description
-                                  ? exp.description
-                                  : row.isPayment
-                                    ? (row.linkedInvoiceNo ? `Fatura #${row.linkedInvoiceNo} ödemesi` : 'Cari ödeme')
-                                    : <span className="text-slate-500 italic">Açıklama girilmemiş</span>}
-                              </div>
-                              <div className="flex items-center gap-1.5 mt-0.5">
-                                <span className={`text-[9px] font-bold px-1.5 py-0.2 rounded uppercase tracking-wide ${
-                                  row.isPayment
-                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                    : 'bg-rose-500/15 text-rose-300'
-                                }`}>
-                                  {row.isPayment ? 'Ödeme' : 'Gelen Fatura'}
-                                </span>
-                                {exp.paymentMethod && (
-                                  <span className="text-[9px] text-slate-400 bg-slate-900/70 px-1.5 py-0.2 rounded border border-slate-700/60">
-                                    {exp.paymentMethod}
-                                  </span>
-                                )}
-                                {row.isPayment && row.linkedInvoiceNo && exp.description && !exp.description.includes(row.linkedInvoiceNo) && (
-                                  <span className="text-[9px] text-slate-500">Bağlı: #{row.linkedInvoiceNo}</span>
-                                )}
-                              </div>
-                            </td>
-
-                            {/* Borç (Fatura) */}
-                            <td className="py-2 px-3 text-right font-mono font-bold whitespace-nowrap tabular-nums align-middle">
+                            {/* 3. Fatura Borç Tutarı */}
+                            <td className="py-2 px-1.5 sm:px-2 text-right font-mono font-bold tabular-nums align-middle truncate">
                               {row.debt > 0 ? (
                                 <span className="text-rose-400">{formatCurrency(row.debt)}</span>
                               ) : (
@@ -1318,8 +1272,23 @@ const Expenses = () => {
                               )}
                             </td>
 
-                            {/* Ödeme */}
-                            <td className="py-2 px-3 text-right font-mono font-bold whitespace-nowrap tabular-nums align-middle">
+                            {/* 4. Ödeme Tarihi */}
+                            <td className="py-2 px-1.5 sm:px-2 font-mono align-middle min-w-0">
+                              {row.isPayment ? (
+                                <span className="text-emerald-400 font-semibold truncate block">{formatDateTR(row.paymentDate)}</span>
+                              ) : row.paymentDate ? (
+                                <span className={`truncate block ${status === 'PAID' ? 'text-emerald-400' : 'text-amber-300'}`}>
+                                  {formatDateTR(row.paymentDate)}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-0.5 text-[9px] sm:text-[10px] font-sans font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 rounded">
+                                  Bekliyor
+                                </span>
+                              )}
+                            </td>
+
+                            {/* 5. Ödeme Tutarı */}
+                            <td className="py-2 px-1.5 sm:px-2 text-right font-mono font-bold tabular-nums align-middle truncate">
                               {row.paid > 0 ? (
                                 <span className="text-emerald-400">{formatCurrency(row.paid)}</span>
                               ) : (
@@ -1327,50 +1296,48 @@ const Expenses = () => {
                               )}
                             </td>
 
-                            {/* Durum */}
-                            <td className="py-2 px-3 text-center whitespace-nowrap align-middle">
+                            {/* 6. Durum */}
+                            <td className="py-2 px-1 sm:px-1.5 text-center align-middle">
                               {!row.isPayment && status === 'PAID' && (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
-                                  <CheckCircle2 className="w-2.5 h-2.5" /> Ödendi
+                                <span className="inline-flex items-center justify-center text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                                  Ödendi
                                 </span>
                               )}
                               {!row.isPayment && status === 'PARTIAL' && (
                                 <div className="inline-flex flex-col items-center">
                                   <span
                                     title={`Kalan: ${formatCurrency(row.remainingForInvoice || 0)}`}
-                                    className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                                    className="inline-flex items-center justify-center text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30"
                                   >
-                                    <AlertCircle className="w-2.5 h-2.5" /> Kısmi
+                                    Kısmi
                                   </span>
-                                  <span className="text-[9px] text-amber-300/80 font-mono mt-0.5">
-                                    Kalan {formatCurrencyShort(row.remainingForInvoice || 0)}
+                                  <span className="text-[8px] text-amber-300/80 font-mono truncate max-w-full">
+                                    {formatCurrencyShort(row.remainingForInvoice || 0)}
                                   </span>
                                 </div>
                               )}
                               {!row.isPayment && status === 'UNPAID' && (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
-                                  <Clock className="w-2.5 h-2.5" /> Ödenmedi
+                                <span className="inline-flex items-center justify-center text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                                  Ödenmedi
                                 </span>
                               )}
                               {row.isPayment && (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                                <span className="inline-flex items-center justify-center text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                                   Ödeme
                                 </span>
                               )}
                             </td>
 
-                            {/* Bakiye (Tekli cari ekstresinde) */}
-                            {selectedCategoryId !== 'ALL' && (
-                              <td className="py-2 px-3 text-right font-mono text-[11px] font-bold whitespace-nowrap tabular-nums align-middle">
-                                <span className={row.runningBalance > 0.01 ? 'text-amber-300' : 'text-slate-300'}>
-                                  {formatCurrency(row.runningBalance)}
-                                </span>
-                              </td>
-                            )}
+                            {/* 7. Bakiye */}
+                            <td className="py-2 px-1.5 sm:px-2 text-right font-mono font-bold tabular-nums align-middle truncate">
+                              <span className={row.runningBalance > 0.01 ? 'text-amber-300' : 'text-slate-300'}>
+                                {formatCurrency(row.runningBalance)}
+                              </span>
+                            </td>
 
-                            {/* İşlemler */}
-                            <td className="py-2 px-3 text-right whitespace-nowrap align-middle">
-                              <div className="inline-flex items-center gap-1">
+                            {/* 8. İşlem */}
+                            <td className="py-2 px-1 sm:px-2 text-right align-middle whitespace-nowrap">
+                              <div className="inline-flex items-center gap-0.5">
                                 {!row.isPayment && status !== 'PAID' && (
                                   <button
                                     onClick={() => openNewPaymentModal({
@@ -1381,7 +1348,7 @@ const Expenses = () => {
                                         ? `${exp.invoiceNo} faturası ödemesi`
                                         : (exp.description ? `${exp.description} ödemesi` : 'Fatura ödemesi'),
                                     })}
-                                    className="px-2 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 text-[10px] font-bold transition-colors"
+                                    className="px-1.5 py-0.5 rounded bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 text-[9px] sm:text-[10px] font-bold transition-colors"
                                     title="Bu faturaya ödeme kaydet"
                                   >
                                     Öde
@@ -1389,17 +1356,17 @@ const Expenses = () => {
                                 )}
                                 <button
                                   onClick={() => row.isPayment ? openEditPaymentModal(exp) : openEditInvoiceModal(exp)}
-                                  className="p-1.5 rounded-lg text-slate-400 hover:text-blue-400 hover:bg-slate-700/60 transition-colors"
+                                  className="p-1 rounded text-slate-400 hover:text-blue-400 hover:bg-slate-700/60 transition-colors"
                                   title="Düzenle"
                                 >
-                                  <Edit2 className="w-3.5 h-3.5" />
+                                  <Edit2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                                 </button>
                                 <button
                                   onClick={() => handleDeleteExpense(exp)}
-                                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-700/60 transition-colors"
+                                  className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-slate-700/60 transition-colors"
                                   title="Sil"
                                 >
-                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <Trash2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                                 </button>
                               </div>
                             </td>
@@ -1408,26 +1375,21 @@ const Expenses = () => {
                       })
                     )}
                   </tbody>
-                  {ledgerRows.length > 0 && (
-                    <tfoot className="bg-slate-900/95 sticky bottom-0 z-10 border-t-2 border-slate-700 text-[11px] font-mono">
+                  {selectedCategory && ledgerRows.length > 0 && (
+                    <tfoot className="bg-slate-900/95 sticky bottom-0 z-10 border-t-2 border-slate-700 text-[10px] sm:text-[11px] font-mono">
                       <tr>
-                        <td
-                          colSpan={selectedCategoryId === 'ALL' ? 4 : 3}
-                          className="py-2 px-3 font-sans font-bold text-slate-300"
-                        >
-                          Filtre Toplamı <span className="text-slate-500 font-normal">({ledgerRows.length} kayıt)</span>
+                        <td colSpan={2} className="py-2 px-2 font-sans font-bold text-slate-300 truncate">
+                          Toplam <span className="text-slate-500 font-normal">({ledgerRows.length})</span>
                         </td>
-                        <td className="py-2 px-3 text-right font-bold text-rose-400 tabular-nums whitespace-nowrap">
+                        <td className="py-2 px-1.5 sm:px-2 text-right font-bold text-rose-400 tabular-nums truncate">
                           {formatCurrency(filteredTotals.totalDebt)}
                         </td>
-                        <td className="py-2 px-3 text-right font-bold text-emerald-400 tabular-nums whitespace-nowrap">
+                        <td className="py-2 px-1.5 sm:px-2" />
+                        <td className="py-2 px-1.5 sm:px-2 text-right font-bold text-emerald-400 tabular-nums truncate">
                           {formatCurrency(filteredTotals.totalPaid)}
                         </td>
-                        <td
-                          colSpan={selectedCategoryId === 'ALL' ? 2 : 3}
-                          className="py-2 px-3 text-right whitespace-nowrap"
-                        >
-                          <span className="font-sans text-[10px] text-slate-400 mr-1.5">Net Fark:</span>
+                        <td colSpan={3} className="py-2 px-2 text-right truncate">
+                          <span className="font-sans text-[10px] text-slate-400 mr-1">Net:</span>
                           <span className={`font-black tabular-nums ${filteredTotals.netDiff > 0.01 ? 'text-amber-400' : 'text-emerald-400'}`}>
                             {formatCurrency(filteredTotals.netDiff)}
                           </span>
@@ -1440,110 +1402,27 @@ const Expenses = () => {
 
               {/* SAYFALAMA / DAHA FAZLA GÖSTER */}
               {ledgerRows.length > visibleLimit && (
-                <div className="px-3.5 py-2 border-t border-slate-700/80 bg-slate-900/70 flex items-center justify-between gap-2 shrink-0 text-xs">
+                <div className="px-3.5 py-1.5 border-t border-slate-700/80 bg-slate-900/70 flex items-center justify-between gap-2 shrink-0 text-xs">
                   <span className="text-slate-400 text-[11px]">
-                    <span className="font-mono font-bold text-slate-200">{displayedLedgerRows.length}</span> / <span className="font-mono font-bold text-slate-200">{ledgerRows.length}</span> kayıt gösteriliyor
+                    <span className="font-mono font-bold text-slate-200">{displayedLedgerRows.length}</span> / <span className="font-mono font-bold text-slate-200">{ledgerRows.length}</span> kayıt
                   </span>
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => setVisibleLimit(l => l + 60)}
-                      className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-[11px] font-bold transition-colors"
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-[10px] font-bold transition-colors"
                     >
-                      Daha Fazla Göster (+60)
+                      +60 Göster
                     </button>
                     <button
                       onClick={() => setVisibleLimit(ledgerRows.length)}
-                      className="px-3 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600/40 text-blue-300 border border-blue-500/30 text-[11px] font-bold transition-colors"
+                      className="px-2.5 py-1 rounded-lg bg-blue-600/20 hover:bg-blue-600/40 text-blue-300 border border-blue-500/30 text-[10px] font-bold transition-colors"
                     >
-                      Tümünü Göster
+                      Tümü
                     </button>
                   </div>
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* --- TABLO GÖRÜNÜMÜ (COMPACT MATRIX) --- */}
-      {activeTab === 'MATRIX' && (
-        <div className="flex-1 bg-slate-800 border border-slate-700 rounded-xl overflow-hidden flex flex-col shadow-xl relative min-h-0">
-          <div className="flex-1 overflow-auto custom-scrollbar">
-            <table className="w-full min-w-[1120px] text-left border-collapse">
-              <thead className="bg-slate-900/95 text-[10px] uppercase text-slate-400 font-bold sticky top-0 z-20 shadow-md">
-                <tr>
-                  <th className="py-2.5 px-3 border-b border-r border-slate-800 min-w-[160px] font-bold text-slate-300 sticky left-0 bg-slate-900 z-30">Gider Carisi</th>
-                  {['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'].map((m, mIdx) => {
-                    const isCurrent = mIdx === currentMonth - 1 && selectedYear === new Date().getFullYear();
-                    return (
-                      <th
-                        key={m}
-                        className={`py-2 px-2 text-right min-w-[74px] border-b border-r border-slate-800 font-bold whitespace-nowrap transition-colors ${
-                          isCurrent ? 'bg-blue-600/30 text-blue-300 font-extrabold' : ''
-                        }`}
-                        title={m}
-                      >
-                        {m}
-                      </th>
-                    );
-                  })}
-                  <th className="py-2.5 px-3 text-right border-b border-slate-800 min-w-[100px] whitespace-nowrap font-bold text-white">TOPLAM</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-700/50">
-                <tr className="bg-slate-800/95 font-bold sticky top-[29px] z-20 shadow-sm text-xs">
-                  <td className="py-2 px-3 text-blue-400 border-r border-slate-700 font-extrabold sticky left-0 bg-slate-800 z-20">TOPLAM</td>
-                  {Array(12).fill(0).map((_, i) => {
-                    const colTotal = matrixRows.reduce((sum, r) => sum + r.months[i], 0);
-                    const isCurrent = i === currentMonth - 1 && selectedYear === new Date().getFullYear();
-                    return (
-                      <td
-                        key={i}
-                        className={`py-2 px-2 text-right text-blue-400 font-mono border-r border-slate-700 whitespace-nowrap text-[11px] tabular-nums tracking-tight ${
-                          isCurrent ? 'bg-blue-600/20 font-bold' : ''
-                        }`}
-                        title={colTotal > 0 ? formatCurrencyShort(colTotal) : ''}
-                      >
-                        {colTotal > 0 ? formatCurrencyShort(colTotal) : '-'}
-                      </td>
-                    );
-                  })}
-                  <td className="py-2 px-3 text-right text-rose-400 font-mono font-black border-l border-slate-700 whitespace-nowrap text-[11px] tabular-nums" title={formatCurrencyShort(totalExpenseYear)}>
-                    {formatCurrencyShort(totalExpenseYear)}
-                  </td>
-                </tr>
-
-                {matrixRows.map((row, idx) => (
-                  <tr key={row.id} className={`group text-xs ${idx % 2 === 0 ? 'bg-slate-800/40' : 'bg-slate-800/10'} hover:bg-slate-700/50 transition-colors`}>
-                    <td className="py-2 px-3 font-medium text-slate-300 border-r border-slate-700/50 whitespace-nowrap group-hover:text-white sticky left-0 bg-slate-800 z-10" title={row.name}>
-                      <button
-                        onClick={() => { setSelectedCategoryId(row.id); setActiveTab('CARI'); }}
-                        className="hover:text-blue-400 transition-colors text-left"
-                      >
-                        {row.name}
-                      </button>
-                    </td>
-                    {row.months.map((amount, mIdx) => {
-                      const isCurrent = mIdx === currentMonth - 1 && selectedYear === new Date().getFullYear();
-                      return (
-                        <td
-                          key={mIdx}
-                          className={`py-2 px-2 text-right font-mono border-r border-slate-700/30 whitespace-nowrap text-[11px] tabular-nums tracking-tight transition-colors ${
-                            isCurrent ? 'bg-blue-500/5' : ''
-                          } ${amount > 0 ? 'text-slate-200 group-hover:text-white font-medium' : 'text-slate-600'}`}
-                          title={amount > 0 ? formatCurrencyShort(amount) : ''}
-                        >
-                          {amount > 0 ? formatCurrencyShort(amount) : <span className="text-slate-600 select-none">-</span>}
-                        </td>
-                      );
-                    })}
-                    <td className="py-2 px-3 font-bold text-right text-slate-200 border-l border-slate-700/50 font-mono whitespace-nowrap text-[11px] tabular-nums group-hover:text-white" title={formatCurrencyShort(row.total)}>
-                      {formatCurrencyShort(row.total)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
           </div>
         </div>
       )}
