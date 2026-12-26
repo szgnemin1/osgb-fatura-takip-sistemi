@@ -462,6 +462,13 @@ export const db = {
     const cats = getStorage<ExpenseCategory[]>(STORAGE_KEYS.EXPENSE_CATEGORIES, []);
     const newCat: ExpenseCategory = { id: generateId(), name, ...(extra || {}) };
     setStorage(STORAGE_KEYS.EXPENSE_CATEGORIES, [...cats, newCat]);
+    if (!isElectron) {
+      fetchWithAuth('/api/expense-categories/upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item: newCat })
+      }).catch(() => {});
+    }
     return newCat;
   },
 
@@ -469,6 +476,13 @@ export const db = {
     const cats = getStorage<ExpenseCategory[]>(STORAGE_KEYS.EXPENSE_CATEGORIES, []);
     const next = cats.map(c => c.id === updated.id ? { ...c, ...updated } : c);
     setStorage(STORAGE_KEYS.EXPENSE_CATEGORIES, next);
+    if (!isElectron) {
+      fetchWithAuth('/api/expense-categories/upsert', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item: updated })
+      }).catch(() => {});
+    }
     return updated;
   },
 
@@ -543,6 +557,7 @@ export const db = {
 
   addExpense: (expense: Omit<Expense, 'id'>) => {
     const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []);
+    const prevMap = new Map(expenses.map(e => [e.id, e]));
     const newExpense: Expense = {
       ...expense,
       id: generateId(),
@@ -550,19 +565,48 @@ export const db = {
     };
     const next = db.recalculateExpenseInvoiceStatuses([...expenses, newExpense]);
     setStorage(STORAGE_KEYS.EXPENSES, next);
+    if (!isElectron) {
+      const changedItems = next.filter(item => {
+        const prev = prevMap.get(item.id);
+        return !prev || prev.status !== item.status || prev.paymentDate !== item.paymentDate;
+      });
+      if (changedItems.length > 0) {
+        fetchWithAuth('/api/expenses/upsert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: changedItems })
+        }).catch(() => {});
+      }
+    }
     return next.find(e => e.id === newExpense.id) || newExpense;
   },
 
   updateExpense: (updated: Expense) => {
     const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []);
+    const prevMap = new Map(expenses.map(e => [e.id, e]));
     const mapped = expenses.map(e => e.id === updated.id ? { ...e, ...updated } : e);
     const next = db.recalculateExpenseInvoiceStatuses(mapped);
     setStorage(STORAGE_KEYS.EXPENSES, next);
+    if (!isElectron) {
+      const changedItems = next.filter(item => {
+        if (item.id === updated.id) return true;
+        const prev = prevMap.get(item.id);
+        return !prev || prev.status !== item.status || prev.paymentDate !== item.paymentDate;
+      });
+      if (changedItems.length > 0) {
+        fetchWithAuth('/api/expenses/upsert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: changedItems })
+        }).catch(() => {});
+      }
+    }
     return next.find(e => e.id === updated.id) || updated;
   },
 
   deleteExpense: (id: string) => {
     const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []);
+    const prevMap = new Map(expenses.map(e => [e.id, e]));
     const remaining = db.recalculateExpenseInvoiceStatuses(expenses.filter(e => e.id !== id));
     setStorage(STORAGE_KEYS.EXPENSES, remaining);
     if (!isElectron) {
@@ -571,6 +615,17 @@ export const db = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id })
       }).catch(() => {});
+      const changedInvoices = remaining.filter(item => {
+        const prev = prevMap.get(item.id);
+        return prev && (prev.status !== item.status || prev.paymentDate !== item.paymentDate);
+      });
+      if (changedInvoices.length > 0) {
+        fetchWithAuth('/api/expenses/upsert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: changedInvoices })
+        }).catch(() => {});
+      }
     }
   },
 
@@ -778,7 +833,7 @@ export const db = {
     } catch (e) { return false; }
   },
 
-  getDbPath: () => dbFilePath,
+  getDbPath: () => 'db/database.sqlite',
   
   getLocalIpAddress: () => {
       return 'localhost';

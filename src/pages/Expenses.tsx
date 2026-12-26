@@ -6,8 +6,11 @@ import {
   Wallet, Plus, Trash2, PieChart as PieIcon, CalendarDays, TrendingUp,
   ChevronLeft, ChevronRight, X, Scale, BarChart3, Search, Edit2,
   FileText, Banknote, Building2, CheckCircle2, Clock, AlertCircle,
-  Phone, CreditCard, Hash, Filter
+  Phone, CreditCard, Hash, Download, FileSpreadsheet
 } from 'lucide-react';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import * as XLSX from 'xlsx';
 import {
   PieChart, Pie, Cell, Tooltip, ResponsiveContainer,
   XAxis, YAxis, CartesianGrid, Legend, AreaChart, Area
@@ -781,6 +784,137 @@ const Expenses = () => {
     }
   };
 
+  // --- CARİ EKSTRE DIŞA AKTARMA (EXCEL & PDF) ---
+  const trToAscii = (val?: string) =>
+    String(val || '')
+      .replace(/İ/g, 'I').replace(/ı/g, 'i')
+      .replace(/Ğ/g, 'G').replace(/ğ/g, 'g')
+      .replace(/Ü/g, 'U').replace(/ü/g, 'u')
+      .replace(/Ş/g, 'S').replace(/ş/g, 's')
+      .replace(/Ö/g, 'O').replace(/ö/g, 'o')
+      .replace(/Ç/g, 'C').replace(/ç/g, 'c')
+      .replace(/₺/g, 'TL');
+
+  const safeFileSlug = (name: string) =>
+    trToAscii(name).replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'Gider_Carisi';
+
+  const getStatusText = (row: LedgerRow) => {
+    if (row.isPayment) return 'Ödeme';
+    if (row.derivedStatus === 'PAID') return 'Ödendi';
+    if (row.derivedStatus === 'PARTIAL') return 'Kısmi';
+    return 'Ödenmedi';
+  };
+
+  const handleExportCariExcel = () => {
+    if (!selectedCategory || ledgerRows.length === 0) return;
+    try {
+      const sheetRows: Record<string, string | number>[] = ledgerRows.map(row => ({
+        'Fatura No': row.expense.invoiceNo || (row.isPayment ? (row.linkedInvoiceNo || 'Ödeme') : ''),
+        'Fatura Tarihi': row.invoiceDate ? formatDateTR(row.invoiceDate) : '',
+        'Fatura Borç Tutarı': row.debt > 0 ? Number(row.debt.toFixed(2)) : 0,
+        'Ödeme Tarihi': row.paymentDate ? formatDateTR(row.paymentDate) : (row.isPayment ? '' : 'Bekliyor'),
+        'Ödeme Tutarı': row.paid > 0 ? Number(row.paid.toFixed(2)) : 0,
+        'Durum': getStatusText(row),
+        'Bakiye': Number(row.runningBalance.toFixed(2)),
+        'Açıklama': row.expense.description || row.expense.paymentMethod || '',
+      }));
+      sheetRows.push({
+        'Fatura No': 'TOPLAM',
+        'Fatura Tarihi': `${ledgerRows.length} kayıt`,
+        'Fatura Borç Tutarı': Number(filteredTotals.totalDebt.toFixed(2)),
+        'Ödeme Tarihi': '',
+        'Ödeme Tutarı': Number(filteredTotals.totalPaid.toFixed(2)),
+        'Durum': 'Net Fark',
+        'Bakiye': Number(filteredTotals.netDiff.toFixed(2)),
+        'Açıklama': '',
+      });
+      const ws = XLSX.utils.json_to_sheet(sheetRows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Gider Ekstresi');
+      XLSX.writeFile(wb, `${safeFileSlug(selectedCategory.name)}_Gider_Ekstresi_${todayISO()}.xlsx`);
+    } catch (err) {
+      console.error('Excel export hatası:', err);
+      alert('Excel dosyası oluşturulamadı.');
+    }
+  };
+
+  const handleExportCariPDF = () => {
+    if (!selectedCategory || ledgerRows.length === 0) return;
+    try {
+      const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+      doc.setProperties({
+        author: 'Mehmet Emin Sezgin',
+        creator: 'OSGB ProFinans — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+        subject: 'Gider Cari Ekstresi'
+      });
+
+      const pageWidth = doc.internal.pageSize.getWidth();
+      const fmtPdf = (n: number) => trToAscii(formatCurrency(n));
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(14);
+      doc.setTextColor(30, 58, 138);
+      doc.text(`GIDER CARI EKSTRESI - ${trToAscii(selectedCategory.name)}`, 14, 15);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(80, 80, 80);
+      const metaParts = [
+        `Tarih: ${formatDateTR(todayISO())}`,
+        selectedCategory.taxNumber ? `VKN: ${selectedCategory.taxNumber}` : '',
+        selectedCategory.iban ? `IBAN: ${selectedCategory.iban}` : '',
+      ].filter(Boolean);
+      doc.text(metaParts.join('  |  '), 14, 21);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(15, 23, 42);
+      doc.text(
+        `Toplam Borc: ${fmtPdf(selectedStats.totalInvoiced)}    |    Toplam Odenen: ${fmtPdf(selectedStats.totalPaid)}    |    Kalan Bakiye: ${fmtPdf(selectedStats.balance)}`,
+        pageWidth - 14,
+        21,
+        { align: 'right' }
+      );
+
+      autoTable(doc, {
+        startY: 26,
+        theme: 'grid',
+        styles: { font: 'helvetica', fontSize: 8, cellPadding: 2 },
+        headStyles: { fillColor: [30, 41, 59], textColor: 255, fontStyle: 'bold', fontSize: 8 },
+        columnStyles: {
+          2: { halign: 'right' },
+          4: { halign: 'right' },
+          5: { halign: 'center' },
+          6: { halign: 'right' },
+        },
+        head: [['Fatura No', 'Fatura Tarihi', 'Fatura Borc Tutari', 'Odeme Tarihi', 'Odeme Tutari', 'Durum', 'Bakiye']],
+        body: ledgerRows.map(row => [
+          trToAscii(row.expense.invoiceNo || (row.isPayment ? (row.linkedInvoiceNo ? `#${row.linkedInvoiceNo}` : 'Odeme') : (row.expense.description || '-'))),
+          row.invoiceDate ? formatDateTR(row.invoiceDate) : '-',
+          row.debt > 0 ? fmtPdf(row.debt) : '-',
+          row.paymentDate ? formatDateTR(row.paymentDate) : (row.isPayment ? '-' : 'Bekliyor'),
+          row.paid > 0 ? fmtPdf(row.paid) : '-',
+          trToAscii(getStatusText(row)),
+          fmtPdf(row.runningBalance),
+        ]),
+        foot: [[
+          'TOPLAM',
+          `${ledgerRows.length} kayit`,
+          fmtPdf(filteredTotals.totalDebt),
+          '',
+          fmtPdf(filteredTotals.totalPaid),
+          'Net Fark',
+          fmtPdf(filteredTotals.netDiff),
+        ]],
+        footStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold', fontSize: 8 },
+      });
+
+      doc.save(`${safeFileSlug(selectedCategory.name)}_Gider_Ekstresi_${todayISO()}.pdf`);
+    } catch (err) {
+      console.error('PDF export hatası:', err);
+      alert('PDF dosyası oluşturulamadı.');
+    }
+  };
+
   // --- MATRİS VE ANALİZ VERİLERİ (useMemo ile önbellekli, sadece gelen fatura / tahakkuk) ---
   const currentMonth = new Date().getMonth() + 1;
   const todayStr = todayISO();
@@ -1102,7 +1236,23 @@ const Expenses = () => {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    <button
+                      onClick={handleExportCariExcel}
+                      disabled={!selectedCategory || ledgerRows.length === 0}
+                      title="Seçili cari ekstresini Excel olarak indir"
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-700/80 hover:bg-emerald-700/70 disabled:opacity-40 text-slate-200 border border-slate-600 text-[11px] font-bold flex items-center gap-1 transition-all whitespace-nowrap"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" /> Excel
+                    </button>
+                    <button
+                      onClick={handleExportCariPDF}
+                      disabled={!selectedCategory || ledgerRows.length === 0}
+                      title="Seçili cari ekstresini PDF olarak indir"
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-700/80 hover:bg-blue-700/70 disabled:opacity-40 text-slate-200 border border-slate-600 text-[11px] font-bold flex items-center gap-1 transition-all whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5 text-blue-400" /> PDF
+                    </button>
                     <button
                       onClick={() => openNewInvoiceModal()}
                       disabled={!selectedCategory}

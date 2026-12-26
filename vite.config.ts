@@ -13,7 +13,7 @@ export default defineConfig(({ mode }) => ({
     emptyOutDir: true,
     sourcemap: false,
     target: 'esnext',
-    minify: 'terser',
+    minify: false,
     rollupOptions: {
       output: {
         manualChunks: {

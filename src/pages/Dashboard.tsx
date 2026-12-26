@@ -1,8 +1,9 @@
 /* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { db } from '../services/db';
 import { TransactionType } from '../types';
-import { RefreshCw, Download, Banknote, CreditCard, Wallet, Scale, FileText, TrendingDown } from 'lucide-react';
+import { RefreshCw, Download, Banknote, CreditCard, Wallet, Scale, FileText, TrendingDown, AlertTriangle } from 'lucide-react';
 import { ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -28,6 +29,7 @@ interface TetkikIncomeSummary {
 const emptyBucket = (): TetkikBucket => ({ cash: 0, pos: 0, total: 0, cashCount: 0, posCount: 0 });
 
 const Dashboard = () => {
+  const navigate = useNavigate();
   const [period, setPeriod] = useState<PeriodKey>('month');
   const [refreshing, setRefreshing] = useState(false);
 
@@ -45,7 +47,11 @@ const Dashboard = () => {
     year: { billed: 0, cariCollected: 0, expenses: 0 },
     all: { billed: 0, cariCollected: 0, expenses: 0 },
     openBalance: 0,
-    debtorFirmCount: 0
+    debtorFirmCount: 0,
+    openExpenseBalance: 0,
+    unpaidExpenseCount: 0,
+    overdueExpenseCount: 0,
+    upcomingExpenseCount: 0
   });
 
   const [chartData, setChartData] = useState<any[]>([]);
@@ -80,10 +86,50 @@ const Dashboard = () => {
     const activeTetkik = tetkikOverride ?? tetkikIncomeRef.current;
     const firms = db.getFirms();
     const transactions = db.getTransactions();
-    const expenses = db.getExpenses().filter(e => e.entryType !== 'PAYMENT');
+    const allExpenses = db.getExpenses();
+    const expenses = allExpenses.filter(e => e.entryType !== 'PAYMENT');
     const now = new Date();
     const currentMonth = now.getMonth() + 1;
     const currentYear = now.getFullYear();
+
+    // Gider Cari Açık Borç & Vade Uyarısı (Sıfır çift sayım)
+    const todayStr = now.toISOString().split('T')[0];
+    const plus7Date = new Date(now);
+    plus7Date.setDate(plus7Date.getDate() + 7);
+    const plus7Str = plus7Date.toISOString().split('T')[0];
+
+    const linkedPaidByInvoice = new Map<string, number>();
+    let totalInvoicedExp = 0;
+    let totalPaidExp = 0;
+    allExpenses.forEach(e => {
+      const amt = Number(e.amount) || 0;
+      if (e.entryType === 'PAYMENT') {
+        totalPaidExp += amt;
+        if (e.linkedInvoiceId) {
+          linkedPaidByInvoice.set(e.linkedInvoiceId, (linkedPaidByInvoice.get(e.linkedInvoiceId) || 0) + amt);
+        }
+      } else {
+        totalInvoicedExp += amt;
+        if (e.legacyPaid) totalPaidExp += amt;
+      }
+    });
+
+    let unpaidExpenseCount = 0;
+    let overdueExpenseCount = 0;
+    let upcomingExpenseCount = 0;
+    expenses.forEach(inv => {
+      if (inv.legacyPaid) return;
+      const amt = Number(inv.amount) || 0;
+      const paid = linkedPaidByInvoice.get(inv.id) || 0;
+      if (amt - paid > 0.01) {
+        unpaidExpenseCount++;
+        if (inv.dueDate) {
+          if (inv.dueDate < todayStr) overdueExpenseCount++;
+          else if (inv.dueDate <= plus7Str) upcomingExpenseCount++;
+        }
+      }
+    });
+    const openExpenseBalance = Math.max(0, totalInvoicedExp - totalPaidExp);
 
     // Sadece onaylanmış ve (çek ise) tahsil edilmiş işlemler nakit/bakiye hesabına dahil edilir
     const approved = transactions.filter(t => {
@@ -133,7 +179,11 @@ const Dashboard = () => {
       year: yearStats,
       all: allStats,
       openBalance: realOpenBalance,
-      debtorFirmCount
+      debtorFirmCount,
+      openExpenseBalance,
+      unpaidExpenseCount,
+      overdueExpenseCount,
+      upcomingExpenseCount
     });
 
     const last6Months = Array.from({ length: 6 }, (_, i) => {
@@ -270,6 +320,8 @@ const Dashboard = () => {
     doc.setFontSize(11);
     doc.setTextColor(0, 0, 0);
     doc.text(`Piyasadaki Toplam Acik Alacak: ${cFormat(metrics.openBalance)}`, 14, yPos);
+    yPos += 7;
+    doc.text(`Odenecek Gider Bakiyesi: ${cFormat(metrics.openExpenseBalance)} (${metrics.unpaidExpenseCount} acik fatura)`, 14, yPos);
 
     doc.save(`Finansal_Ozet_${new Date().toISOString().split('T')[0]}.pdf`);
   };
@@ -382,9 +434,9 @@ const Dashboard = () => {
         </div>
       </div>
 
-      {/* SEVK NAKİT / POS KIRILIMI & PİYASA ALACAĞI */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 bg-slate-800/80 border border-slate-700 rounded-xl p-5">
+      {/* SEVK NAKİT / POS KIRILIMI, PİYASA ALACAĞI & ÖDENECEK GİDER */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="md:col-span-2 lg:col-span-2 bg-slate-800/80 border border-slate-700 rounded-xl p-5">
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-sm font-bold text-slate-200">Sevk Gelirleri (Nakit & POS) — {periodLabel}</h3>
             {!tetkikIncome.connected && (
@@ -431,6 +483,36 @@ const Dashboard = () => {
             <span>Tahsil: {formatCurrency(metrics.all.cariCollected)}</span>
           </div>
         </div>
+
+        <button
+          type="button"
+          onClick={() => navigate('/expenses')}
+          className="text-left bg-slate-800/80 hover:bg-slate-800 border border-slate-700 hover:border-rose-500/50 rounded-xl p-5 flex flex-col justify-between transition-colors cursor-pointer"
+        >
+          <div>
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-400 mb-2">
+              <span>ÖDENECEK GİDER</span>
+              <AlertTriangle className={`w-4 h-4 ${metrics.overdueExpenseCount > 0 ? 'text-rose-400' : metrics.upcomingExpenseCount > 0 ? 'text-amber-400' : 'text-emerald-400'}`} />
+            </div>
+            <div className={`text-2xl font-bold ${metrics.openExpenseBalance > 0.01 ? 'text-rose-400' : 'text-emerald-400'}`}>
+              {formatCurrency(metrics.openExpenseBalance)}
+            </div>
+          </div>
+          <div className="mt-3 pt-2 border-t border-slate-700/60 text-[11px] text-slate-400 flex items-center justify-between gap-2">
+            <span>{metrics.unpaidExpenseCount} açık fatura</span>
+            {metrics.overdueExpenseCount > 0 ? (
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 whitespace-nowrap">
+                {metrics.overdueExpenseCount} vadesi geçti
+              </span>
+            ) : metrics.upcomingExpenseCount > 0 ? (
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 whitespace-nowrap">
+                {metrics.upcomingExpenseCount} vade yakın
+              </span>
+            ) : (
+              <span className="text-emerald-400 font-semibold">Güncel</span>
+            )}
+          </div>
+        </button>
       </div>
 
       {/* SON 6 AY GRAFİĞİ */}

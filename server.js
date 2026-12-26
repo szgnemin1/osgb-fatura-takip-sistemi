@@ -20,6 +20,7 @@ const bodyParser = require('body-parser');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const sqlite3 = require('sqlite3').verbose();
 const { open } = require('sqlite');
 const helmet = require('helmet');
@@ -1916,8 +1917,8 @@ app.post('/api/save', authenticateToken, async (req, res) => {
         await upsertTable('osgb_firms', 'firms', 'id', false);
         await upsertTable('osgb_transactions', 'transactions', 'id', false);
         await upsertTable('osgb_preparation', 'preparation', 'firmId', true);
-        await upsertTable('osgb_expense_categories', 'expense_categories', 'id', true);
-        await upsertTable('osgb_expenses', 'expenses', 'id', true);
+        await upsertTable('osgb_expense_categories', 'expense_categories', 'id', false);
+        await upsertTable('osgb_expenses', 'expenses', 'id', false);
         await upsertTable('osgb_external_health', 'external_health', 'id', false);
 
         if (newData.osgb_global_settings) {
@@ -2185,6 +2186,69 @@ app.post('/api/firms/delete', authenticateToken, requireAdmin, async (req, res) 
         try { await db.run('ROLLBACK'); } catch (_) {}
         console.error('Firma silme hatası:', e);
         res.status(500).json({ error: 'Firma silme hatası' });
+    }
+});
+
+// 3.3.0 API: Gider Kaydı Tekil / Toplu Atomik Upsert (Çoklu Kullanıcı Çakışma Korumalı)
+app.post('/api/expenses/upsert', authenticateToken, async (req, res) => {
+    try {
+        const rawItems = Array.isArray(req.body?.items)
+            ? req.body.items
+            : (req.body?.item ? [req.body.item] : []);
+        if (rawItems.length === 0) return res.status(400).json({ error: 'Kaydedilecek gider verisi boş.' });
+
+        const isSafeMoney = (v) => v === undefined || v === null || v === '' || (Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= 100000000);
+        for (const item of rawItems) {
+            if (!item || typeof item !== 'object' || !item.id || !isSafeMoney(item.amount)) {
+                return res.status(400).json({ error: 'Geçersiz gider kaydı veya tutar.' });
+            }
+        }
+
+        await db.run('BEGIN IMMEDIATE TRANSACTION');
+        const stmt = await db.prepare('INSERT OR REPLACE INTO expenses (id, data) VALUES (?, ?)');
+        for (const item of rawItems) {
+            await stmt.run(String(item.id), JSON.stringify(item));
+        }
+        await stmt.finalize();
+        await db.run('COMMIT');
+
+        io.emit('db_updated');
+        res.json({ success: true, count: rawItems.length });
+    } catch (e) {
+        try { await db.run('ROLLBACK'); } catch (_) {}
+        console.error('Gider upsert hatası:', e);
+        res.status(500).json({ error: 'Gider kaydı sunucuya yazılamadı.' });
+    }
+});
+
+// 3.3.0.1 API: Gider Carisi (Kategori) Tekil / Toplu Atomik Upsert
+app.post('/api/expense-categories/upsert', authenticateToken, async (req, res) => {
+    try {
+        const rawItems = Array.isArray(req.body?.items)
+            ? req.body.items
+            : (req.body?.item ? [req.body.item] : []);
+        if (rawItems.length === 0) return res.status(400).json({ error: 'Kaydedilecek cari verisi boş.' });
+
+        for (const item of rawItems) {
+            if (!item || typeof item !== 'object' || !item.id || !String(item.name || '').trim()) {
+                return res.status(400).json({ error: 'Geçersiz gider carisi verisi.' });
+            }
+        }
+
+        await db.run('BEGIN IMMEDIATE TRANSACTION');
+        const stmt = await db.prepare('INSERT OR REPLACE INTO expense_categories (id, data) VALUES (?, ?)');
+        for (const item of rawItems) {
+            await stmt.run(String(item.id), JSON.stringify(item));
+        }
+        await stmt.finalize();
+        await db.run('COMMIT');
+
+        io.emit('db_updated');
+        res.json({ success: true, count: rawItems.length });
+    } catch (e) {
+        try { await db.run('ROLLBACK'); } catch (_) {}
+        console.error('Gider carisi upsert hatası:', e);
+        res.status(500).json({ error: 'Gider carisi sunucuya yazılamadı.' });
     }
 });
 
@@ -8497,6 +8561,35 @@ app.get('/mutabakat/:token', async (req, res) => {
 
 const buildPath = path.join(__dirname, 'build');
 if (fs.existsSync(buildPath)) {
+    const assetsDir = path.join(buildPath, 'assets');
+    const gzipCache = new Map();
+    app.get('/assets/:fileName', (req, res, next) => {
+        try {
+            const acceptEncoding = String(req.headers['accept-encoding'] || '');
+            if (!acceptEncoding.includes('gzip')) return next();
+            const safeName = path.basename(String(req.params.fileName || ''));
+            if (!safeName || safeName !== req.params.fileName) return next();
+            const isJs = safeName.endsWith('.js');
+            const isCss = safeName.endsWith('.css');
+            if (!isJs && !isCss) return next();
+            const filePath = path.join(assetsDir, safeName);
+            if (!filePath.startsWith(assetsDir + path.sep)) return next();
+            let gzBuf = gzipCache.get(safeName);
+            if (!gzBuf) {
+                if (!fs.existsSync(filePath)) return next();
+                const raw = fs.readFileSync(filePath);
+                gzBuf = zlib.gzipSync(raw, { level: 6 });
+                gzipCache.set(safeName, gzBuf);
+            }
+            res.setHeader('Content-Type', isJs ? 'application/javascript; charset=utf-8' : 'text/css; charset=utf-8');
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            return res.send(gzBuf);
+        } catch (_) {
+            return next();
+        }
+    });
     app.use(express.static(buildPath));
     app.get('*', (req, res) => res.sendFile(path.join(buildPath, 'index.html')));
 } else {
