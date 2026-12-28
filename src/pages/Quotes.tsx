@@ -1,12 +1,16 @@
 /* Copyright (c) 2026 Mehmet Emin Sezgin (szgn_emin) <m.e.sezgin04@gmail.com>. Lisans: PolyForm Noncommercial 1.0.0 — Kaynak kod açıktır; yazılı izin olmadan satılamaz, ticari amaçla kullanılamaz veya ücretli bir sisteme dahil edilemez. */
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { db } from '../services/db';
 import { trIncludes } from '../utils/turkishSearch';
 import { Firm, PricingModel, GlobalSettings } from '../types';
-import { FileSignature, Search, Download, Settings, X, Save, CheckCircle, Clock, TrendingUp, Percent, Filter, Send, Mail, MessageSquare, Loader2 } from 'lucide-react';
+import {
+  FileSignature, Search, Download, Settings, X, Save, CheckCircle,
+  Clock, Filter, Send, Mail, MessageSquare, Loader2, FolderArchive, AlertCircle
+} from 'lucide-react';
 import { COMPANY_LOGO_BASE64 } from '../assets/logoBase64';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
+import { toPng } from 'html-to-image';
 
 let cachedArialBase64: string | null = null;
 const loadArialBase64 = async (): Promise<string> => {
@@ -17,46 +21,197 @@ const loadArialBase64 = async (): Promise<string> => {
   }
   return cachedArialBase64;
 };
-import { toPng } from 'html-to-image';
 
-interface QuoteItem {
-  firmId: string;
-  firmName: string;
-  currentModel: PricingModel;
-  
-  currentBasePersonLimit: number;
-  currentBaseFee: number;
-  currentExtraPersonFee: number;
+const QUOTE_DRAFTS_STORAGE_KEY = 'osgb_quote_drafts_v1';
 
+interface QuoteDraftValues {
   newBasePersonLimit: number;
   newBaseFee: number;
   newExtraPersonFee: number;
 }
 
+interface QuoteItem extends QuoteDraftValues {
+  firmId: string;
+  firmName: string;
+  currentModel: PricingModel;
+  currentBasePersonLimit: number;
+  currentBaseFee: number;
+  currentExtraPersonFee: number;
+}
+
+const readQuoteDrafts = (): Record<string, QuoteDraftValues> => {
+  try {
+    const raw = localStorage.getItem(QUOTE_DRAFTS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+};
+
+const writeQuoteDrafts = (drafts: Record<string, QuoteDraftValues>) => {
+  try {
+    localStorage.setItem(QUOTE_DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+  } catch {
+    // localStorage doluysa sessizce geç
+  }
+};
+
+const removeQuoteDraft = (firmId: string) => {
+  const drafts = readQuoteDrafts();
+  if (drafts[firmId]) {
+    delete drafts[firmId];
+    writeQuoteDrafts(drafts);
+  }
+};
+
+// Telefon varsa WhatsApp (öncelikli), yoksa geçerli e-posta varsa E-posta, ikisi de yoksa null
+const resolveFirmSendChannel = (firm: Firm): 'whatsapp' | 'email' | null => {
+  const phoneDigits = String(firm.phone || '').replace(/\D/g, '');
+  if (phoneDigits.length >= 10) return 'whatsapp';
+  const email = String(firm.email || '').trim();
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return 'email';
+  return null;
+};
+
+// Bağımlılıksız ZIP (STORE + CRC32 + UTF-8 dosya adı bayrağı) oluşturucu
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+const crc32 = (data: Uint8Array): number => {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < data.length; i++) {
+    c = CRC32_TABLE[(c ^ data[i]) & 0xFF] ^ (c >>> 8);
+  }
+  return (c ^ 0xFFFFFFFF) >>> 0;
+};
+
+const createZipBlob = (files: { name: string; data: Uint8Array }[]): Blob => {
+  const encoder = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBytes = encoder.encode(file.name);
+    const data = file.data;
+    const checksum = crc32(data);
+
+    // Local file header (30 bytes + name)
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lhv = new DataView(lh.buffer);
+    lhv.setUint32(0, 0x04034B50, true);
+    lhv.setUint16(4, 20, true); // version needed
+    lhv.setUint16(6, 0x0800, true); // UTF-8 filename
+    lhv.setUint16(8, 0, true); // STORE (no compression)
+    lhv.setUint16(10, 0, true); // mod time
+    lhv.setUint16(12, 0x5421, true); // mod date
+    lhv.setUint32(14, checksum, true);
+    lhv.setUint32(18, data.length, true);
+    lhv.setUint32(22, data.length, true);
+    lhv.setUint16(26, nameBytes.length, true);
+    lhv.setUint16(28, 0, true);
+    lh.set(nameBytes, 30);
+
+    localParts.push(lh, data);
+
+    // Central directory header (46 bytes + name)
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cdv = new DataView(cd.buffer);
+    cdv.setUint32(0, 0x02014B50, true);
+    cdv.setUint16(4, 20, true);
+    cdv.setUint16(6, 20, true);
+    cdv.setUint16(8, 0x0800, true); // UTF-8 filename
+    cdv.setUint16(10, 0, true); // STORE
+    cdv.setUint16(12, 0, true);
+    cdv.setUint16(14, 0x5421, true);
+    cdv.setUint32(16, checksum, true);
+    cdv.setUint32(20, data.length, true);
+    cdv.setUint32(24, data.length, true);
+    cdv.setUint16(28, nameBytes.length, true);
+    cdv.setUint16(30, 0, true);
+    cdv.setUint16(32, 0, true);
+    cdv.setUint16(34, 0, true);
+    cdv.setUint16(36, 0, true);
+    cdv.setUint32(38, 0, true);
+    cdv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+
+    centralParts.push(cd);
+    offset += lh.length + data.length;
+  }
+
+  const centralSize = centralParts.reduce((s, p) => s + p.length, 0);
+  const eocd = new Uint8Array(22);
+  const eocdv = new DataView(eocd.buffer);
+  eocdv.setUint32(0, 0x06054B50, true);
+  eocdv.setUint16(4, 0, true);
+  eocdv.setUint16(6, 0, true);
+  eocdv.setUint16(8, files.length, true);
+  eocdv.setUint16(10, files.length, true);
+  eocdv.setUint32(12, centralSize, true);
+  eocdv.setUint32(16, offset, true);
+  eocdv.setUint16(20, 0, true);
+
+  return new Blob([...localParts, ...centralParts, eocd], { type: 'application/zip' });
+};
+
 const DEFAULT_INTRO = `<p><b>KONU:</b> {{YIL}} Yılı Fiyat Teklifi</p><br/><p>Sayın; <b>{{FIRMA_ADI}} Yetkilisi</b></p><p>{{ESKI_YIL}} yılı için ülke şartlarını da değerlendirerek her yıl olduğu gibi bu yıl da en uygun fiyatlandırmayı yapmaya çalıştık.</p><p>{{YIL}} yılı için belirlediğimiz fiyat aşağıdaki gibi olacaktır.</p><p>Sizlerle uzun yıllar çalışmak ümidiyle</p><p>Gereğini saygılarımızla bilginize sunarız.</p>`;
-const DEFAULT_FOOTER = `<p><b>Soner KAYA</b></p><p>Çankaya OSGB Sorumlu Müdür</p><br/><p><span style="font-size: 12px;">*Fiyatlara K.D.V. Dahildir.</span></p><p><span style="font-size: 12px;">*Asgari ücrete yıl içinde zam yapılması durumunda fiyatlama değişecektir.</span></p><p><span style="font-size: 12px;">*Tehlike sınıfı değişirse fiyat değişecektir.</span></p><p><span style="font-size: 12px;">*Tetkikler fiyata dahil değil.</span></p>`;
+const DEFAULT_FOOTER = `<p><b>Soner KAYA</b></p><p>Cankaya OSGB Sorumlu Müdür</p><br/><p><span style="font-size: 12px;">*Fiyatlara K.D.V. Dahildir.</span></p><p><span style="font-size: 12px;">*Asgari ücrete yıl içinde zam yapılması durumunda fiyatlama değişecektir.</span></p><p><span style="font-size: 12px;">*Tehlike sınıfı değişirse fiyat değişecektir.</span></p><p><span style="font-size: 12px;">*Tetkikler fiyata dahil değil.</span></p>`;
 
 const Quotes = () => {
   const [firms, setFirms] = useState<Firm[]>([]);
   const [quotes, setQuotes] = useState<Record<string, QuoteItem>>({});
+  const quotesRef = useRef<Record<string, QuoteItem>>({});
+  quotesRef.current = quotes;
+
   const [searchTerm, setSearchTerm] = useState('');
   const [quoteYear, setQuoteYear] = useState<number>(new Date().getFullYear() + 1);
   const [isGenerating, setIsGenerating] = useState<string | null>(null);
+  const [isSendingRowId, setIsSendingRowId] = useState<string | null>(null);
+  const [isApprovingId, setIsApprovingId] = useState<string | null>(null);
+  const [isSavingAll, setIsSavingAll] = useState(false);
+
+  // Seçim (Toplu ZIP / Toplu Gönder için opsiyonel seçim)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  // Toplu İşlem İlerleme Durumu
+  const [bulkProgress, setBulkProgress] = useState<{
+    mode: 'zip' | 'send' | 'save' | 'approve';
+    current: number;
+    total: number;
+    label: string;
+  } | null>(null);
+  const bulkCancelRef = useRef(false);
+
+  // Sayfa içi bildirim (toast)
+  const [toast, setToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const showToast = (type: 'success' | 'error' | 'info', text: string) => {
+    setToast({ type, text });
+    setTimeout(() => {
+      setToast(prev => (prev?.text === text ? null : prev));
+    }, 4500);
+  };
 
   // Editor State
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [introText, setIntroText] = useState(DEFAULT_INTRO);
   const [footerText, setFooterText] = useState(DEFAULT_FOOTER);
 
-  // Toplu Zam Oranı State'leri
-  const [bulkRaisePercent, setBulkRaisePercent] = useState<string>('');
-  const [bulkRoundType, setBulkRoundType] = useState<'round' | 'ceil10' | 'ceil50' | 'none'>('round');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
   const [groups, setGroups] = useState<string[]>([]);
   const [quotePage, setQuotePage] = useState<number>(1);
   const QUOTE_PAGE_SIZE = 50;
 
-  // WhatsApp / E-Posta Gönderim Modalı State'leri
+  // İletişim bilgisi eksikse açılan hızlı gönderim modalı
   const [sendModalFirm, setSendModalFirm] = useState<Firm | null>(null);
   const [sendChannel, setSendChannel] = useState<'whatsapp' | 'email' | 'both'>('whatsapp');
   const [sendPhone, setSendPhone] = useState('');
@@ -76,13 +231,15 @@ const Quotes = () => {
     setFirms(loadedFirms);
     const loadedGroups = db.getFirmGroups ? db.getFirmGroups() : [];
     setGroups(loadedGroups);
-    
-    const settings = db.getGlobalSettings() || {} as GlobalSettings;
+
+    const settings = db.getGlobalSettings() || ({} as GlobalSettings);
     if (settings.quoteIntroTemplate) setIntroText(settings.quoteIntroTemplate);
     if (settings.quoteFooterTemplate) setFooterText(settings.quoteFooterTemplate);
 
+    const savedDrafts = readQuoteDrafts();
     const initialQuotes: Record<string, QuoteItem> = {};
     loadedFirms.forEach(firm => {
+      const draft = savedDrafts[firm.id];
       initialQuotes[firm.id] = {
         firmId: firm.id,
         firmName: firm.name,
@@ -90,51 +247,85 @@ const Quotes = () => {
         currentBasePersonLimit: firm.basePersonLimit || 0,
         currentBaseFee: firm.baseFee || 0,
         currentExtraPersonFee: firm.extraPersonFee || 0,
-        newBasePersonLimit: firm.proposedBasePersonLimit || firm.basePersonLimit || 0,
-        newBaseFee: firm.proposedBaseFee || firm.baseFee || 0,
-        newExtraPersonFee: firm.proposedExtraPersonFee || firm.extraPersonFee || 0
+        newBasePersonLimit: draft ? draft.newBasePersonLimit : (firm.proposedBasePersonLimit ?? firm.basePersonLimit ?? 0),
+        newBaseFee: draft ? draft.newBaseFee : (firm.proposedBaseFee ?? firm.baseFee ?? 0),
+        newExtraPersonFee: draft ? draft.newExtraPersonFee : (firm.proposedExtraPersonFee ?? firm.extraPersonFee ?? 0),
       };
     });
     setQuotes(initialQuotes);
   };
 
-  const handleNewValueChange = (firmId: string, field: keyof QuoteItem, value: string) => {
-    const numVal = parseFloat(value);
-    setQuotes(prev => ({
-      ...prev,
-      [firmId]: {
-        ...prev[firmId],
-        [field]: isNaN(numVal) ? 0 : numVal
-      }
-    }));
+  // Tek bir firmayı state içinde güncelle — diğer firmaların yazılmış taslaklarına ASLA dokunma!
+  const patchSingleFirmInState = (savedFirm: Firm, syncCurrentPrices = false, clearDraft = true) => {
+    setFirms(prev => prev.map(f => (f.id === savedFirm.id ? savedFirm : f)));
+    setQuotes(prev => {
+      const cur = prev[savedFirm.id];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [savedFirm.id]: {
+          ...cur,
+          firmName: savedFirm.name,
+          currentModel: savedFirm.pricingModel,
+          ...(syncCurrentPrices
+            ? {
+                currentBasePersonLimit: savedFirm.basePersonLimit || 0,
+                currentBaseFee: savedFirm.baseFee || 0,
+                currentExtraPersonFee: savedFirm.extraPersonFee || 0,
+                newBasePersonLimit: savedFirm.basePersonLimit || 0,
+                newBaseFee: savedFirm.baseFee || 0,
+                newExtraPersonFee: savedFirm.extraPersonFee || 0,
+              }
+            : {}),
+        },
+      };
+    });
+    if (clearDraft) removeQuoteDraft(savedFirm.id);
+  };
+
+  const handleNewValueChange = (firmId: string, field: keyof QuoteDraftValues, value: string) => {
+    const parsed = value === '' ? 0 : parseFloat(value);
+    const numVal = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+    setQuotes(prev => {
+      const existing = prev[firmId];
+      if (!existing) return prev;
+      const updatedItem: QuoteItem = { ...existing, [field]: numVal };
+      const drafts = readQuoteDrafts();
+      drafts[firmId] = {
+        newBasePersonLimit: updatedItem.newBasePersonLimit,
+        newBaseFee: updatedItem.newBaseFee,
+        newExtraPersonFee: updatedItem.newExtraPersonFee,
+      };
+      writeQuoteDrafts(drafts);
+      return { ...prev, [firmId]: updatedItem };
+    });
   };
 
   const handleSaveTemplates = () => {
-    const currentSettings = db.getGlobalSettings() || {} as GlobalSettings;
+    const currentSettings = db.getGlobalSettings() || ({} as GlobalSettings);
     currentSettings.quoteIntroTemplate = introText;
     currentSettings.quoteFooterTemplate = footerText;
     db.saveGlobalSettings(currentSettings);
     setIsEditorOpen(false);
-    alert('Şablonlar başarıyla kaydedildi!');
+    showToast('success', 'Teklif şablonları başarıyla kaydedildi.');
   };
 
   const createHtmlToImage = async (html: string, widthPx: number = 800) => {
     const div = document.createElement('div');
-    // Sayfa içinde görünmez ama viewport içinde kalacak şekilde ayarlıyoruz
     div.style.position = 'absolute';
     div.style.top = '0px';
     div.style.left = '0px';
     div.style.width = `${widthPx}px`;
-    div.style.padding = '20px'; // Render hatasını önlemek için biraz padding
+    div.style.padding = '20px';
     div.style.margin = '0';
     div.style.backgroundColor = '#ffffff';
     div.style.fontFamily = 'Arial, sans-serif';
-    div.style.fontSize = '16px'; 
+    div.style.fontSize = '16px';
     div.style.color = '#000000';
     div.style.lineHeight = '1.5';
-    div.style.zIndex = '-1000'; // Arkada kalmasını sağlar
+    div.style.zIndex = '-1000';
     div.style.pointerEvents = 'none';
-    // XSS koruması: script, iframe, object, svg ve olay (on*) niteliklerini temizle
+
     const parsedDoc = new DOMParser().parseFromString(html, 'text/html');
     parsedDoc.querySelectorAll('script, iframe, object, embed, svg, style, link, meta').forEach(el => el.remove());
     parsedDoc.querySelectorAll('*').forEach(el => {
@@ -148,25 +339,23 @@ const Quotes = () => {
     });
     div.innerHTML = parsedDoc.body.innerHTML;
     document.body.appendChild(div);
-    
-    // Tarayıcının DOM'u tam render etmesi için bekliyoruz (blank image hatasını çözer)
-    await new Promise(r => setTimeout(r, 300));
-    
+
+    await new Promise(r => setTimeout(r, 150));
+
     try {
-        // İlk render genellikle boştur, bu yüzden iki kez çağırarak garantiye alıyoruz
-        await toPng(div, { pixelRatio: 2, backgroundColor: '#ffffff' });
-        const dataUrl = await toPng(div, { pixelRatio: 2, backgroundColor: '#ffffff' });
-        document.body.removeChild(div);
-        return dataUrl;
+      await toPng(div, { pixelRatio: 2, backgroundColor: '#ffffff' });
+      const dataUrl = await toPng(div, { pixelRatio: 2, backgroundColor: '#ffffff' });
+      document.body.removeChild(div);
+      return dataUrl;
     } catch (e) {
-        console.error('html-to-image hatası:', e);
-        document.body.removeChild(div);
-        return null;
+      console.error('html-to-image hatası:', e);
+      if (div.parentNode) document.body.removeChild(div);
+      return null;
     }
   };
 
   const buildQuotePdf = async (firmId: string) => {
-    const quote = quotes[firmId];
+    const quote = quotesRef.current[firmId];
     if (!quote) throw new Error('Teklif verisi bulunamadı.');
 
     const { default: jsPDF } = await import('jspdf');
@@ -185,7 +374,7 @@ const Quotes = () => {
       .replace(/{{FIRMA_ADI}}/g, safeFirmName)
       .replace(/{{YIL}}/g, quoteYear.toString())
       .replace(/{{ESKI_YIL}}/g, (quoteYear - 1).toString());
-      
+
     const processedFooter = footerText
       .replace(/{{FIRMA_ADI}}/g, safeFirmName)
       .replace(/{{YIL}}/g, quoteYear.toString())
@@ -198,145 +387,187 @@ const Quotes = () => {
     doc.setProperties({
       author: 'Mehmet Emin Sezgin',
       creator: 'OSGB ProFinans — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
-      subject: 'OSGB Finans ve Fatura Çıktısı'
+      subject: 'OSGB Finans ve Fatura Çıktısı',
     });
-    
+
     const arialB64 = await loadArialBase64();
-    doc.addFileToVFS("Arial.ttf", arialB64);
-    doc.addFont("Arial.ttf", "Arial", "normal");
-    doc.addFont("Arial.ttf", "Arial", "bold"); 
-    
+    doc.addFileToVFS('Arial.ttf', arialB64);
+    doc.addFont('Arial.ttf', 'Arial', 'normal');
+    doc.addFont('Arial.ttf', 'Arial', 'bold');
+
     let currentY = 15;
 
     if (COMPANY_LOGO_BASE64 && COMPANY_LOGO_BASE64.startsWith('data:image')) {
-        try {
-            const imgProps = doc.getImageProperties(COMPANY_LOGO_BASE64);
-            const maxLogoWidth = 40;
-            let finalW = maxLogoWidth;
-            let finalH = (imgProps.height * maxLogoWidth) / imgProps.width;
-            
-            if (finalH > 25) {
-                finalH = 25;
-                finalW = (imgProps.width * finalH) / imgProps.height;
-            }
-            
-            doc.addImage(COMPANY_LOGO_BASE64, 'PNG', 14, currentY, finalW, finalH);
-            currentY += finalH + 15;
-        } catch (e) {
-            doc.addImage(COMPANY_LOGO_BASE64, 'PNG', 14, currentY, 30, 30);
-            currentY += 45;
+      try {
+        const imgProps = doc.getImageProperties(COMPANY_LOGO_BASE64);
+        const maxLogoWidth = 40;
+        let finalW = maxLogoWidth;
+        let finalH = (imgProps.height * maxLogoWidth) / imgProps.width;
+        if (finalH > 25) {
+          finalH = 25;
+          finalW = (imgProps.width * finalH) / imgProps.height;
         }
+        doc.addImage(COMPANY_LOGO_BASE64, 'PNG', 14, currentY, finalW, finalH);
+        currentY += finalH + 15;
+      } catch {
+        doc.addImage(COMPANY_LOGO_BASE64, 'PNG', 14, currentY, 30, 30);
+        currentY += 45;
+      }
     } else {
-        currentY += 10;
+      currentY += 10;
     }
 
     const rightX = 196;
     const today = new Date().toLocaleDateString('tr-TR');
-    doc.setFont("Arial", "normal");
+    doc.setFont('Arial', 'normal');
     doc.setFontSize(12);
     doc.text(`Tarih: ${today}`, rightX, 25, { align: 'right' });
 
     if (introDataUrl) {
-        const props = doc.getImageProperties(introDataUrl);
-        const renderW = 180;
-        const renderH = (props.height * renderW) / props.width;
-        doc.addImage(introDataUrl, 'PNG', 14, currentY, renderW, renderH);
-        currentY += renderH + 10;
+      const props = doc.getImageProperties(introDataUrl);
+      const renderW = 180;
+      const renderH = (props.height * renderW) / props.width;
+      doc.addImage(introDataUrl, 'PNG', 14, currentY, renderW, renderH);
+      currentY += renderH + 10;
     }
 
     (doc as any).autoTable({
-        startY: currentY,
-        head: [['Kalem', 'Eski Değer / Fiyat', 'Yeni Değer / Fiyat']],
-        body: [
-            [
-                'Taban Kişi Limiti',
-                `${quote.currentBasePersonLimit} Kişi`,
-                `${quote.newBasePersonLimit || quote.currentBasePersonLimit} Kişi`
-            ],
-            [
-                'Taban Ücret (Aylık)',
-                `${quote.currentBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
-                `${quote.newBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`
-            ],
-            [
-                'Ekstra Kişi Başı Ücret',
-                `${quote.currentExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
-                `${quote.newExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`
-            ]
+      startY: currentY,
+      head: [['Kalem', 'Eski Değer / Fiyat', 'Yeni Değer / Fiyat']],
+      body: [
+        [
+          'Taban Kişi Limiti',
+          `${quote.currentBasePersonLimit} Kişi`,
+          `${quote.newBasePersonLimit || quote.currentBasePersonLimit} Kişi`,
         ],
-        styles: { font: 'Arial', fontStyle: 'normal', fontSize: 11, cellPadding: 5, textColor: [0,0,0], lineColor: [0,0,0], lineWidth: 0.1 },
-        headStyles: { fillColor: [255, 255, 255], textColor: [0,0,0] },
-        bodyStyles: { fillColor: [255, 255, 255] },
-        theme: 'plain',
+        [
+          'Taban Ücret (Aylık)',
+          `${quote.currentBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
+          `${quote.newBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
+        ],
+        [
+          'Ekstra Kişi Başı Ücret',
+          `${quote.currentExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
+          `${quote.newExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`,
+        ],
+      ],
+      styles: { font: 'Arial', fontStyle: 'normal', fontSize: 11, cellPadding: 5, textColor: [0, 0, 0], lineColor: [0, 0, 0], lineWidth: 0.1 },
+      headStyles: { fillColor: [255, 255, 255], textColor: [0, 0, 0] },
+      bodyStyles: { fillColor: [255, 255, 255] },
+      theme: 'plain',
     });
-    
+
     currentY = (doc as any).lastAutoTable.finalY + 15;
 
     if (footerDataUrl) {
-        const props = doc.getImageProperties(footerDataUrl);
-        const renderW = 180;
-        const renderH = (props.height * renderW) / props.width;
-        
-        if (currentY + renderH > 280) {
-            doc.addPage();
-            currentY = 20;
-        }
-
-        doc.addImage(footerDataUrl, 'PNG', 14, currentY, renderW, renderH);
+      const props = doc.getImageProperties(footerDataUrl);
+      const renderW = 180;
+      const renderH = (props.height * renderW) / props.width;
+      if (currentY + renderH > 280) {
+        doc.addPage();
+        currentY = 20;
+      }
+      doc.addImage(footerDataUrl, 'PNG', 14, currentY, renderW, renderH);
     }
 
-    const safeName = quote.firmName.substring(0,20).replace(/[^a-zA-Z0-9çğıöşüÇĞİÖŞÜ]/g, '_');
+    const safeName = quote.firmName.substring(0, 32).replace(/[^a-zA-Z0-9çğıöşüÇĞİÖŞÜ_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '') || 'Firma';
     const fileName = `${quoteYear}_Fiyat_Teklifi_${safeName}.pdf`;
     return { doc, fileName, quote };
   };
 
+  const buildDefaultQuoteMessage = (firm: Firm, q: QuoteItem) =>
+    `Sayın Yetkili (${firm.name}),\n\n` +
+    `${quoteYear} yılı OSGB hizmet fiyat teklifimiz ekte PDF olarak sunulmuştur.\n` +
+    `• Taban Kişi Limiti: ${q.newBasePersonLimit || q.currentBasePersonLimit} Kişi\n` +
+    `• Aylık Taban Ücret: ${q.newBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL\n` +
+    `• Ekstra Kişi Başı Ücret: ${q.newExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL\n\n` +
+    `Bilginize sunar, iyi çalışmalar dileriz.`;
+
+  // Tekil PDF indir — diğer firmaların taslakları ASLA silinmez
   const handleDownloadSingleQuote = async (firmId: string) => {
-    const quote = quotes[firmId];
-    if (!quote) return;
+    const firm = firms.find(f => f.id === firmId);
+    const quote = quotesRef.current[firmId];
+    if (!firm || !quote) return;
     setIsGenerating(firmId);
 
     try {
       const { doc, fileName } = await buildQuotePdf(firmId);
       doc.save(fileName);
 
-      // Güncelle ve Kaydet
-      const firmIndex = firms.findIndex(f => f.id === firmId);
-      if (firmIndex !== -1) {
-        const firm = firms[firmIndex];
-        firm.quoteStatus = 'ONAYDA';
-        firm.proposedBasePersonLimit = quote.newBasePersonLimit;
-        firm.proposedBaseFee = quote.newBaseFee;
-        firm.proposedExtraPersonFee = quote.newExtraPersonFee;
-        db.updateFirm(firm);
-        loadData();
-      }
-
-    } catch (err) {
+      const updatedFirm: Firm = {
+        ...firm,
+        quoteStatus: firm.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA',
+        proposedBasePersonLimit: quote.newBasePersonLimit,
+        proposedBaseFee: quote.newBaseFee,
+        proposedExtraPersonFee: quote.newExtraPersonFee,
+      };
+      const saved = await db.updateFirm(updatedFirm);
+      patchSingleFirmInState(saved, false, true);
+      showToast('success', `${firm.name} PDF indirildi ve teklif kaydedildi.`);
+    } catch (err: any) {
       console.error(err);
-      alert('PDF oluşturulurken bir hata oluştu.');
+      showToast('error', err?.message || 'PDF oluşturulurken veya kaydedilirken hata oluştu.');
     } finally {
       setIsGenerating(null);
     }
   };
 
-  const openSendQuoteModal = (firm: Firm, defaultChannel: 'whatsapp' | 'email' | 'both') => {
-    const q = quotes[firm.id];
+  // Tek Tuş Gönderim (Öncelik: Telefon/WhatsApp -> E-posta; ikisi de yoksa modal açılır)
+  const handleSmartSendQuote = async (firm: Firm) => {
+    const q = quotesRef.current[firm.id];
     if (!q) return;
-    setSendModalFirm(firm);
-    setSendChannel(defaultChannel);
-    setSendPhone(firm.phone || '');
-    setSendEmail(firm.email || '');
-    setSendSubject(`${quoteYear} Yılı OSGB Fiyat Teklifi - ${firm.name}`);
-    setSendMessage(
-      `Sayın Yetkili (${firm.name}),\n\n` +
-      `${quoteYear} yılı OSGB hizmet fiyat teklifimiz ekte PDF olarak sunulmuştur.\n` +
-      `• Taban Kişi Limiti: ${q.newBasePersonLimit || q.currentBasePersonLimit} Kişi\n` +
-      `• Aylık Taban Ücret: ${q.newBaseFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL\n` +
-      `• Ekstra Kişi Başı Ücret: ${q.newExtraPersonFee.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL\n\n` +
-      `Bilginize sunar, iyi çalışmalar dileriz.`
-    );
-    setSaveContactToFirm(true);
-    setSendFeedback(null);
+
+    const autoChannel = resolveFirmSendChannel(firm);
+    if (!autoChannel) {
+      setSendModalFirm(firm);
+      setSendChannel('whatsapp');
+      setSendPhone(firm.phone || '');
+      setSendEmail(firm.email || '');
+      setSendSubject(`${quoteYear} Yılı OSGB Fiyat Teklifi - ${firm.name}`);
+      setSendMessage(buildDefaultQuoteMessage(firm, q));
+      setSaveContactToFirm(true);
+      setSendFeedback(null);
+      return;
+    }
+
+    setIsSendingRowId(firm.id);
+    try {
+      const { doc, fileName, quote } = await buildQuotePdf(firm.id);
+      const pdfBase64 = doc.output('datauristring');
+      const subject = `${quoteYear} Yılı OSGB Fiyat Teklifi - ${firm.name}`;
+      const message = buildDefaultQuoteMessage(firm, quote);
+
+      await db.sendQuote({
+        firmId: firm.id,
+        firmName: firm.name,
+        phone: autoChannel === 'whatsapp' ? String(firm.phone || '').trim() : undefined,
+        email: autoChannel === 'email' ? String(firm.email || '').trim() : undefined,
+        channel: autoChannel,
+        subject,
+        message,
+        pdfBase64,
+        fileName,
+        saveContactToFirm: false,
+      });
+
+      const updatedFirm: Firm = {
+        ...firm,
+        quoteStatus: firm.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA',
+        proposedBasePersonLimit: quote.newBasePersonLimit,
+        proposedBaseFee: quote.newBaseFee,
+        proposedExtraPersonFee: quote.newExtraPersonFee,
+      };
+      const saved = await db.updateFirm(updatedFirm);
+      patchSingleFirmInState(saved, false, true);
+      showToast(
+        'success',
+        `${firm.name} → ${autoChannel === 'whatsapp' ? 'WhatsApp' : 'E-posta'} ile gönderildi.`
+      );
+    } catch (err: any) {
+      showToast('error', `${firm.name}: ${err?.message || 'Teklif gönderilemedi.'}`);
+    } finally {
+      setIsSendingRowId(null);
+    }
   };
 
   const handleConfirmSendQuote = async () => {
@@ -368,30 +599,26 @@ const Quotes = () => {
         message: sendMessage.trim(),
         pdfBase64,
         fileName,
-        saveContactToFirm
+        saveContactToFirm,
       });
 
-      // Teklif durumunu ONAYDA yap ve önerilen ücretleri kaydet
-      const firmIndex = firms.findIndex(f => f.id === sendModalFirm.id);
-      if (firmIndex !== -1) {
-        const updatedFirm = {
-          ...firms[firmIndex],
-          quoteStatus: 'ONAYDA' as const,
-          proposedBasePersonLimit: quote.newBasePersonLimit,
-          proposedBaseFee: quote.newBaseFee,
-          proposedExtraPersonFee: quote.newExtraPersonFee,
-          ...(saveContactToFirm && sendPhone.trim() ? { phone: sendPhone.trim() } : {}),
-          ...(saveContactToFirm && sendEmail.trim() ? { email: sendEmail.trim() } : {})
-        };
-        db.updateFirm(updatedFirm);
-        loadData();
-      }
+      const updatedFirm: Firm = {
+        ...sendModalFirm,
+        quoteStatus: sendModalFirm.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA',
+        proposedBasePersonLimit: quote.newBasePersonLimit,
+        proposedBaseFee: quote.newBaseFee,
+        proposedExtraPersonFee: quote.newExtraPersonFee,
+        ...(saveContactToFirm && sendPhone.trim() ? { phone: sendPhone.trim() } : {}),
+        ...(saveContactToFirm && sendEmail.trim() ? { email: sendEmail.trim() } : {}),
+      };
+      const saved = await db.updateFirm(updatedFirm);
+      patchSingleFirmInState(saved, false, true);
 
       setSendFeedback({ type: 'success', text: res.message || 'Fiyat teklifi başarıyla gönderildi.' });
       setTimeout(() => {
         setSendModalFirm(null);
         setSendFeedback(null);
-      }, 1500);
+      }, 1200);
     } catch (err: any) {
       setSendFeedback({ type: 'error', text: err.message || 'Teklif gönderilemedi.' });
     } finally {
@@ -399,266 +626,521 @@ const Quotes = () => {
     }
   };
 
-  const handleApproveQuote = (firmId: string) => {
-    if (!window.confirm("Teklifi onaylamak istediğinize emin misiniz? Firmanın güncel fiyatları kalıcı olarak değişecektir.")) return;
+  // Teklif Onayla → EN GÜNCEL yazılan değerleri doğrudan firma kartına kalıcı işle
+  const handleApproveQuote = async (firmId: string) => {
+    const firm = firms.find(f => f.id === firmId);
+    const quote = quotesRef.current[firmId];
+    if (!firm || !quote) return;
 
-    const firmIndex = firms.findIndex(f => f.id === firmId);
-    if (firmIndex !== -1) {
-      const firm = firms[firmIndex];
-      firm.quoteStatus = 'ONAYLANDI';
-      if (firm.proposedBasePersonLimit !== undefined) firm.basePersonLimit = firm.proposedBasePersonLimit;
-      if (firm.proposedBaseFee !== undefined) firm.baseFee = firm.proposedBaseFee;
-      if (firm.proposedExtraPersonFee !== undefined) firm.extraPersonFee = firm.proposedExtraPersonFee;
-      
-      db.updateFirm(firm);
-      loadData();
+    const finalLimit = quote.newBasePersonLimit;
+    const finalBase = quote.newBaseFee;
+    const finalExtra = quote.newExtraPersonFee;
+
+    const confirmed = window.confirm(
+      `${firm.name} teklifini onaylamak istediğinize emin misiniz?\n\n` +
+      `Firma kartına kalıcı işlenecek yeni değerler:\n` +
+      `• Taban Kişi: ${finalLimit} Kişi\n` +
+      `• Taban Ücret: ${finalBase.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL\n` +
+      `• Ekstra Kişi: ${finalExtra.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`
+    );
+    if (!confirmed) return;
+
+    setIsApprovingId(firmId);
+    try {
+      const updatedFirm: Firm = {
+        ...firm,
+        quoteStatus: 'ONAYLANDI',
+        basePersonLimit: finalLimit,
+        baseFee: finalBase,
+        extraPersonFee: finalExtra,
+        proposedBasePersonLimit: finalLimit,
+        proposedBaseFee: finalBase,
+        proposedExtraPersonFee: finalExtra,
+      };
+      const saved = await db.updateFirm(updatedFirm);
+      patchSingleFirmInState(saved, true, true);
+      showToast('success', `${firm.name} onaylandı ve yeni fiyatlar firma kaydına kalıcı işlendi.`);
+    } catch (err: any) {
+      showToast('error', `Onay kaydedilemedi: ${err?.message || 'Sunucu hatası'}`);
+    } finally {
+      setIsApprovingId(null);
     }
   };
 
   const filteredFirms = firms.filter(f => {
     const matchesSearch = trIncludes(f.name, searchTerm);
-    const matchesGroup = selectedGroup === 'ALL'
-      ? true
-      : selectedGroup === 'UNGROUPED'
-      ? !f.group
-      : f.group === selectedGroup;
-    const matchesModel = f.pricingModel === PricingModel.STANDARD || f.pricingModel === PricingModel.TOLERANCE || f.pricingModel === PricingModel.PER_CAPITA;
+    const matchesGroup =
+      selectedGroup === 'ALL'
+        ? true
+        : selectedGroup === 'UNGROUPED'
+          ? !f.group
+          : f.group === selectedGroup;
+    const matchesModel =
+      f.pricingModel === PricingModel.STANDARD ||
+      f.pricingModel === PricingModel.TOLERANCE ||
+      f.pricingModel === PricingModel.PER_CAPITA;
     return matchesSearch && matchesGroup && matchesModel;
   });
 
-  // Toplu Zam Oranını Uygula (Tüm ücretlere belirtilen yüzdeyi işler)
-  const handleApplyBulkRaise = () => {
-    const percent = parseFloat(bulkRaisePercent);
-    if (isNaN(percent) || percent <= 0 || percent > 500) {
-      alert("Lütfen 1 ile 500 arasında geçerli bir zam oranı girin (Örn: 25 veya 40).");
-      return;
+  // Toplu işlemler için hedef liste: seçili firma varsa onlar, yoksa filtrelenen tüm firmalar
+  const getTargetFirms = () => {
+    if (selectedIds.size > 0) {
+      return filteredFirms.filter(f => selectedIds.has(f.id));
     }
-
-    if (filteredFirms.length === 0) {
-      alert("İşlem yapılacak firma bulunamadı.");
-      return;
-    }
-
-    const calculateNewFee = (currentFee: number): number => {
-      if (!currentFee || currentFee <= 0) return 0;
-      const raw = currentFee * (1 + percent / 100);
-      if (bulkRoundType === 'ceil10') {
-        return Math.ceil(raw / 10) * 10;
-      } else if (bulkRoundType === 'ceil50') {
-        return Math.ceil(raw / 50) * 50;
-      } else if (bulkRoundType === 'none') {
-        return Math.round(raw * 100) / 100;
-      }
-      return Math.round(raw);
-    };
-
-    setQuotes(prev => {
-      const updated = { ...prev };
-      filteredFirms.forEach(firm => {
-        const q = updated[firm.id];
-        if (!q) return;
-
-        updated[firm.id] = {
-          ...q,
-          newBaseFee: calculateNewFee(q.currentBaseFee),
-          newExtraPersonFee: calculateNewFee(q.currentExtraPersonFee)
-        };
-      });
-      return updated;
-    });
-
-    alert(`%${percent} zam oranı listelenen ${filteredFirms.length} firmanın taban ve ekstra ücretlerine başarıyla uygulandı.`);
+    return filteredFirms;
   };
 
-  // Tüm Yeni Teklifleri Taslak Olarak Kaydet
-  const handleSaveAllQuotes = () => {
-    let count = 0;
-    const updatedFirms = [...firms];
-    
-    Object.values(quotes).forEach(q => {
-      const firm = updatedFirms.find(f => f.id === q.firmId);
-      if (firm) {
-        firm.proposedBasePersonLimit = q.newBasePersonLimit;
-        firm.proposedBaseFee = q.newBaseFee;
-        firm.proposedExtraPersonFee = q.newExtraPersonFee;
-        if (!firm.quoteStatus || firm.quoteStatus === 'BEKLIYOR') {
-          firm.quoteStatus = 'ONAYDA';
+  const toggleSelectFirm = (firmId: string) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(firmId)) next.delete(firmId);
+      else next.add(firmId);
+      return next;
+    });
+  };
+
+  const totalQuotePages = Math.max(1, Math.ceil(filteredFirms.length / QUOTE_PAGE_SIZE));
+  const safeQuotePage = Math.min(quotePage, totalQuotePages);
+  const pageFirms = filteredFirms.slice((safeQuotePage - 1) * QUOTE_PAGE_SIZE, safeQuotePage * QUOTE_PAGE_SIZE);
+  const allPageSelected = pageFirms.length > 0 && pageFirms.every(f => selectedIds.has(f.id));
+
+  const toggleSelectCurrentPage = () => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (allPageSelected) {
+        pageFirms.forEach(f => next.delete(f.id));
+      } else {
+        pageFirms.forEach(f => next.add(f.id));
+      }
+      return next;
+    });
+  };
+
+  // Toplu PDF İndir (ZIP içinde her firmanın PDF'i ayrı)
+  const handleBulkDownloadZip = async () => {
+    const targets = getTargetFirms();
+    if (targets.length === 0) {
+      showToast('info', 'İndirilecek firma bulunamadı.');
+      return;
+    }
+
+    bulkCancelRef.current = false;
+    setBulkProgress({ mode: 'zip', current: 0, total: targets.length, label: 'Başlatılıyor...' });
+    const files: { name: string; data: Uint8Array }[] = [];
+    const usedNames = new Map<string, number>();
+    let failedCount = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (bulkCancelRef.current) break;
+        const firm = targets[i];
+        setBulkProgress({ mode: 'zip', current: i + 1, total: targets.length, label: firm.name });
+
+        try {
+          const { doc, fileName, quote } = await buildQuotePdf(firm.id);
+          const count = usedNames.get(fileName) || 0;
+          usedNames.set(fileName, count + 1);
+          const uniqueName = count === 0 ? fileName : fileName.replace(/\.pdf$/i, `_${count + 1}.pdf`);
+
+          const buf = new Uint8Array(doc.output('arraybuffer'));
+          files.push({ name: uniqueName, data: buf });
+
+          const updatedFirm: Firm = {
+            ...firm,
+            quoteStatus: firm.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA',
+            proposedBasePersonLimit: quote.newBasePersonLimit,
+            proposedBaseFee: quote.newBaseFee,
+            proposedExtraPersonFee: quote.newExtraPersonFee,
+          };
+          const saved = await db.updateFirm(updatedFirm);
+          patchSingleFirmInState(saved, false, true);
+        } catch (err) {
+          console.error(`ZIP oluşturma hatası (${firm.name}):`, err);
+          failedCount++;
         }
-        db.updateFirm(firm);
-        count++;
       }
-    });
 
-    setFirms(updatedFirms);
-    alert(`${count} firmanın teklif fiyatları taslak olarak kaydedildi.`);
+      if (files.length === 0) {
+        showToast('error', 'Hiçbir PDF oluşturulamadı.');
+        return;
+      }
+
+      const zipBlob = createZipBlob(files);
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${quoteYear}_Fiyat_Teklifleri_Toplu.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+      showToast(
+        'success',
+        `${files.length} firmanın PDF'i tek ZIP olarak indirildi${failedCount ? ` (${failedCount} hata)` : ''}${bulkCancelRef.current ? ' (iptal edildi)' : ''}.`
+      );
+    } finally {
+      setBulkProgress(null);
+    }
   };
 
-  // Tüm Teklifleri Onayla ve Firmanın Ana Sözleşme Fiyatı Yap
-  const handleApproveAllQuotes = () => {
-    const toApprove = filteredFirms.filter(f => {
-      const q = quotes[f.id];
+  // Toplu Gönderim (Öncelik: WhatsApp -> E-posta; iletişim yoksa atla)
+  const handleBulkSendQuotes = async () => {
+    const targets = getTargetFirms();
+    if (targets.length === 0) {
+      showToast('info', 'Gönderilecek firma bulunamadı.');
+      return;
+    }
+
+    let wpCount = 0;
+    let mailCount = 0;
+    let skipCount = 0;
+    targets.forEach(f => {
+      const ch = resolveFirmSendChannel(f);
+      if (ch === 'whatsapp') wpCount++;
+      else if (ch === 'email') mailCount++;
+      else skipCount++;
+    });
+
+    if (wpCount === 0 && mailCount === 0) {
+      showToast('error', 'Hedef firmaların hiçbirinde geçerli telefon veya e-posta kaydı yok.');
+      return;
+    }
+
+    const ok = window.confirm(
+      `Toplu Fiyat Teklifi Gönderimi (${targets.length} firma):\n\n` +
+      `• WhatsApp (öncelikli): ${wpCount} firma\n` +
+      `• E-posta: ${mailCount} firma\n` +
+      `• İletişim bilgisi yok (atlanacak): ${skipCount} firma\n\n` +
+      `Gönderim başlatılsın mı?`
+    );
+    if (!ok) return;
+
+    bulkCancelRef.current = false;
+    setBulkProgress({ mode: 'send', current: 0, total: wpCount + mailCount, label: 'Başlatılıyor...' });
+
+    let sentWp = 0;
+    let sentMail = 0;
+    let errorCount = 0;
+    let processed = 0;
+    const errorNames: string[] = [];
+
+    try {
+      for (const firm of targets) {
+        if (bulkCancelRef.current) break;
+        const ch = resolveFirmSendChannel(firm);
+        if (!ch) continue;
+
+        processed++;
+        setBulkProgress({
+          mode: 'send',
+          current: processed,
+          total: wpCount + mailCount,
+          label: `${firm.name} (${ch === 'whatsapp' ? 'WhatsApp' : 'E-posta'})`,
+        });
+
+        try {
+          const { doc, fileName, quote } = await buildQuotePdf(firm.id);
+          const pdfBase64 = doc.output('datauristring');
+          const subject = `${quoteYear} Yılı OSGB Fiyat Teklifi - ${firm.name}`;
+          const message = buildDefaultQuoteMessage(firm, quote);
+
+          await db.sendQuote({
+            firmId: firm.id,
+            firmName: firm.name,
+            phone: ch === 'whatsapp' ? String(firm.phone || '').trim() : undefined,
+            email: ch === 'email' ? String(firm.email || '').trim() : undefined,
+            channel: ch,
+            subject,
+            message,
+            pdfBase64,
+            fileName,
+            saveContactToFirm: false,
+          });
+
+          const updatedFirm: Firm = {
+            ...firm,
+            quoteStatus: firm.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA',
+            proposedBasePersonLimit: quote.newBasePersonLimit,
+            proposedBaseFee: quote.newBaseFee,
+            proposedExtraPersonFee: quote.newExtraPersonFee,
+          };
+          const saved = await db.updateFirm(updatedFirm);
+          patchSingleFirmInState(saved, false, true);
+
+          if (ch === 'whatsapp') {
+            sentWp++;
+            // WhatsApp oturum kararlılığı için kısa bekleme
+            await new Promise(r => setTimeout(r, 1200));
+          } else {
+            sentMail++;
+          }
+        } catch (err) {
+          console.error(`Toplu gönderim hatası (${firm.name}):`, err);
+          errorCount++;
+          if (errorNames.length < 5) errorNames.push(firm.name);
+        }
+      }
+
+      const summary =
+        `Toplu gönderim bitti: ${sentWp} WhatsApp, ${sentMail} E-posta gönderildi` +
+        `${skipCount ? `, ${skipCount} atlandı` : ''}` +
+        `${errorCount ? `, ${errorCount} hata (${errorNames.join(', ')})` : ''}.`;
+      showToast(errorCount > 0 ? 'info' : 'success', summary);
+    } finally {
+      setBulkProgress(null);
+    }
+  };
+
+  // Tüm Teklifleri Taslak Olarak Kalıcı Kaydet
+  const handleSaveAllQuotes = async () => {
+    const targets = getTargetFirms();
+    if (targets.length === 0) return;
+
+    setIsSavingAll(true);
+    bulkCancelRef.current = false;
+    setBulkProgress({ mode: 'save', current: 0, total: targets.length, label: 'Kaydediliyor...' });
+    let savedCount = 0;
+    let errorCount = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (bulkCancelRef.current) break;
+        const firm = targets[i];
+        const q = quotesRef.current[firm.id];
+        if (!q) continue;
+        setBulkProgress({ mode: 'save', current: i + 1, total: targets.length, label: firm.name });
+        try {
+          const updatedFirm: Firm = {
+            ...firm,
+            proposedBasePersonLimit: q.newBasePersonLimit,
+            proposedBaseFee: q.newBaseFee,
+            proposedExtraPersonFee: q.newExtraPersonFee,
+            quoteStatus: !firm.quoteStatus || firm.quoteStatus === 'BEKLIYOR' ? 'ONAYDA' : firm.quoteStatus,
+          };
+          const saved = await db.updateFirm(updatedFirm);
+          patchSingleFirmInState(saved, false, true);
+          savedCount++;
+        } catch {
+          errorCount++;
+        }
+      }
+      showToast(
+        errorCount ? 'info' : 'success',
+        `${savedCount} firmanın teklif taslağı kalıcı kaydedildi${errorCount ? ` (${errorCount} hata)` : ''}.`
+      );
+    } finally {
+      setIsSavingAll(false);
+      setBulkProgress(null);
+    }
+  };
+
+  // Tüm Teklifleri Onayla ve Ana Sözleşme Fiyatına İşle
+  const handleApproveAllQuotes = async () => {
+    const targets = getTargetFirms().filter(f => {
+      const q = quotesRef.current[f.id];
       return q && q.newBaseFee > 0;
     });
 
-    if (toApprove.length === 0) {
-      alert("Onaylanacak geçerli fiyat teklifi bulunamadı.");
+    if (targets.length === 0) {
+      showToast('info', 'Onaylanacak geçerli fiyat teklifi bulunamadı.');
       return;
     }
 
-    if (!window.confirm(`DİKKAT: Listelenen ${toApprove.length} firmanın yeni teklif fiyatları, kalıcı olarak mevcut cari sözleşme fiyatı olarak güncellenecektir. Onaylıyor musunuz?`)) {
+    if (
+      !window.confirm(
+        `DİKKAT: ${targets.length} firmanın yeni teklif fiyatları kalıcı olarak firma kartındaki ana sözleşme fiyatı yapılacaktır. Onaylıyor musunuz?`
+      )
+    ) {
       return;
     }
 
-    toApprove.forEach(f => {
-      const q = quotes[f.id];
-      if (q) {
-        f.quoteStatus = 'ONAYLANDI';
-        f.basePersonLimit = q.newBasePersonLimit;
-        f.baseFee = q.newBaseFee;
-        f.extraPersonFee = q.newExtraPersonFee;
-        f.proposedBasePersonLimit = q.newBasePersonLimit;
-        f.proposedBaseFee = q.newBaseFee;
-        f.proposedExtraPersonFee = q.newExtraPersonFee;
-        db.updateFirm(f);
+    bulkCancelRef.current = false;
+    setBulkProgress({ mode: 'approve', current: 0, total: targets.length, label: 'Onaylanıyor...' });
+    let approvedCount = 0;
+    let errorCount = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (bulkCancelRef.current) break;
+        const firm = targets[i];
+        const q = quotesRef.current[firm.id];
+        if (!q) continue;
+        setBulkProgress({ mode: 'approve', current: i + 1, total: targets.length, label: firm.name });
+        try {
+          const updatedFirm: Firm = {
+            ...firm,
+            quoteStatus: 'ONAYLANDI',
+            basePersonLimit: q.newBasePersonLimit,
+            baseFee: q.newBaseFee,
+            extraPersonFee: q.newExtraPersonFee,
+            proposedBasePersonLimit: q.newBasePersonLimit,
+            proposedBaseFee: q.newBaseFee,
+            proposedExtraPersonFee: q.newExtraPersonFee,
+          };
+          const saved = await db.updateFirm(updatedFirm);
+          patchSingleFirmInState(saved, true, true);
+          approvedCount++;
+        } catch {
+          errorCount++;
+        }
       }
-    });
-
-    loadData();
-    alert(`${toApprove.length} firmanın sözleşme fiyatları kalıcı olarak güncellendi ve teklifler onaylandı.`);
+      showToast(
+        errorCount ? 'info' : 'success',
+        `${approvedCount} firmanın sözleşme fiyatları kalıcı güncellendi${errorCount ? ` (${errorCount} hata)` : ''}.`
+      );
+    } finally {
+      setBulkProgress(null);
+    }
   };
 
   const modules = {
     toolbar: [
-      [{ 'header': [1, 2, 3, false] }],
+      [{ header: [1, 2, 3, false] }],
       ['bold', 'italic', 'underline', 'strike'],
-      [{ 'color': [] }, { 'background': [] }],
-      [{ 'list': 'ordered'}, { 'list': 'bullet' }],
-      ['clean']
+      [{ color: [] }, { background: [] }],
+      [{ list: 'ordered' }, { list: 'bullet' }],
+      ['clean'],
     ],
   };
 
+  const activeTargetCount = getTargetFirms().length;
+
   return (
-    <div className="space-y-6 max-w-7xl mx-auto">
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
+    <div className="space-y-4 max-w-7xl mx-auto pb-8">
+      {/* HEADER */}
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
         <div>
           <h1 className="text-2xl font-bold text-slate-100 flex items-center gap-3">
-            <FileSignature className="w-8 h-8 text-blue-500" />
+            <FileSignature className="w-7 h-7 text-blue-500" />
             Fiyat Teklifi Hazırlama
           </h1>
-          <p className="text-slate-400 mt-1">Sözleşmesi yenilenecek firmalar için teklif kağıdı oluşturun.</p>
+          <p className="text-xs sm:text-sm text-slate-400 mt-0.5">
+            Yazılan teklif tutarları otomatik taslak olarak korunur; sayfa değiştirince veya PDF indirince silinmez.
+          </p>
         </div>
-        <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2 bg-slate-800 rounded-lg px-3 py-2 border border-slate-700">
-                <span className="text-sm text-slate-300">Teklif Yılı:</span>
-                <input 
-                    type="number" 
-                    value={quoteYear} 
-                    onChange={e => setQuoteYear(Number(e.target.value))}
-                    className="bg-slate-900 border border-slate-600 rounded px-2 py-1 text-white text-sm w-20 outline-none focus:border-blue-500"
-                />
-            </div>
-            <button 
-                onClick={() => setIsEditorOpen(true)}
-                className="bg-purple-600 hover:bg-purple-500 text-white px-4 py-2.5 rounded-lg text-sm font-medium transition-colors flex items-center gap-2 shadow-lg shadow-purple-900/20"
-            >
-                <Settings size={18} /> Şablonu Düzenle
-            </button>
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 bg-slate-800 rounded-lg px-3 py-2 border border-slate-700">
+            <span className="text-xs sm:text-sm text-slate-300">Teklif Yılı:</span>
+            <input
+              type="number"
+              value={quoteYear}
+              onChange={e => setQuoteYear(Number(e.target.value))}
+              className="bg-slate-900 border border-slate-600 rounded px-2 py-1 text-white text-sm w-20 outline-none focus:border-blue-500"
+            />
+          </div>
+          <button
+            onClick={() => setIsEditorOpen(true)}
+            className="bg-purple-600 hover:bg-purple-500 text-white px-4 py-2 rounded-lg text-xs sm:text-sm font-medium transition-colors flex items-center gap-2 shadow-lg shadow-purple-900/20"
+          >
+            <Settings size={16} /> Şablonu Düzenle
+          </button>
         </div>
       </div>
 
-      {/* TOPLU ZAM ORANI & İŞLEM PANELİ */}
-      <div className="bg-slate-800/90 border border-slate-700 p-4 rounded-xl shadow-lg flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4">
-        {/* Sol Taraf: Zam Oranı Girişi & Hızlı Yüzdeler & Yuvarlama */}
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2 text-slate-200">
-            <div className="w-9 h-9 rounded-lg bg-blue-500/10 border border-blue-500/30 flex items-center justify-center text-blue-400">
-              <TrendingUp className="w-5 h-5" />
+      {/* TOAST BİLDİRİM */}
+      {toast && (
+        <div
+          className={`p-3 rounded-xl text-xs font-semibold border flex items-center justify-between gap-2 ${
+            toast.type === 'success'
+              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+              : toast.type === 'error'
+                ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                : 'bg-blue-500/15 border-blue-500/40 text-blue-300'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {toast.type === 'error' ? <AlertCircle size={15} /> : <CheckCircle size={15} />}
+            <span>{toast.text}</span>
+          </div>
+          <button onClick={() => setToast(null)} className="opacity-70 hover:opacity-100"><X size={14} /></button>
+        </div>
+      )}
+
+      {/* TOPLU İŞLEM İLERLEME ÇUBUĞU */}
+      {bulkProgress && (
+        <div className="bg-slate-800 border border-blue-500/50 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <Loader2 className="w-5 h-5 text-blue-400 animate-spin shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-bold text-white truncate">
+                {bulkProgress.mode === 'zip' && 'ZIP hazırlanıyor'}
+                {bulkProgress.mode === 'send' && 'Teklifler gönderiliyor'}
+                {bulkProgress.mode === 'save' && 'Taslaklar kaydediliyor'}
+                {bulkProgress.mode === 'approve' && 'Teklifler onaylanıyor'}
+                : {bulkProgress.current} / {bulkProgress.total} — {bulkProgress.label}
+              </div>
+              <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden mt-1.5">
+                <div
+                  className="h-full bg-blue-500 transition-all duration-200"
+                  style={{ width: `${bulkProgress.total > 0 ? Math.round((bulkProgress.current / bulkProgress.total) * 100) : 0}%` }}
+                />
+              </div>
             </div>
-            <div>
-              <div className="text-xs font-bold text-slate-200">Toplu Zam Oranı:</div>
-              <div className="text-[10px] text-slate-400">Tüm fiyatları tek tıkla artırın</div>
-            </div>
           </div>
-
-          <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5">
-            <Percent className="w-4 h-4 text-slate-400" />
-            <input 
-              type="number"
-              min="0"
-              max="500"
-              placeholder="Oran (Örn: 35)"
-              value={bulkRaisePercent}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === '') { setBulkRaisePercent(''); return; }
-                const n = Number(v);
-                if (!Number.isFinite(n) || n < 0) return;
-                setBulkRaisePercent(String(Math.min(500, n)));
-              }}
-              className="bg-transparent text-sm text-white font-bold w-32 outline-none placeholder:text-slate-500"
-            />
-            <span className="text-xs text-slate-400 font-semibold">%</span>
-          </div>
-
-          {/* Hızlı Yüzde Butonları */}
-          <div className="flex items-center gap-1">
-            {[20, 25, 30, 40, 50].map(pct => (
-              <button
-                key={pct}
-                type="button"
-                onClick={() => setBulkRaisePercent(String(pct))}
-                className={`text-[11px] font-semibold px-2 py-1 rounded transition-colors ${
-                  bulkRaisePercent === String(pct)
-                    ? 'bg-blue-600 text-white shadow-sm'
-                    : 'bg-slate-700 hover:bg-slate-600 text-slate-300'
-                }`}
-              >
-                +{pct}%
-              </button>
-            ))}
-          </div>
-
-          {/* Yuvarlama Seçeneği */}
-          <div className="flex items-center gap-1 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1">
-            <span className="text-[11px] text-slate-400">Yuvarlama:</span>
-            <select
-              value={bulkRoundType}
-              onChange={(e) => setBulkRoundType(e.target.value as any)}
-              className="bg-transparent text-xs text-white outline-none cursor-pointer"
-            >
-              <option value="round" className="bg-slate-900">Tam Sayı (Düz)</option>
-              <option value="ceil10" className="bg-slate-900">10'un Katı (Örn: 2450 TL)</option>
-              <option value="ceil50" className="bg-slate-900">50'nin Katı (Örn: 2450 / 2500 TL)</option>
-              <option value="none" className="bg-slate-900">Kuruşlu (Hassas)</option>
-            </select>
-          </div>
-
           <button
             type="button"
-            onClick={handleApplyBulkRaise}
-            className="bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs px-4 py-2 rounded-lg flex items-center gap-1.5 shadow-md shadow-blue-900/30 transition-all active:scale-95"
+            onClick={() => { bulkCancelRef.current = true; }}
+            className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 text-xs font-bold shrink-0 transition-colors"
           >
-            <TrendingUp className="w-4 h-4" />
-            <span>Zam Oranını Uygula ({filteredFirms.length} Firma)</span>
+            Durdur
           </button>
         </div>
+      )}
 
-        {/* Sağ Taraf: Toplu Kaydet & Toplu Onayla Butonları */}
-        <div className="flex items-center gap-2 self-end lg:self-auto shrink-0">
+      {/* TOPLU İŞLEM ARAÇ ÇUBUĞU (Yüzde zam otomasyonu kaldırıldı) */}
+      <div className="bg-slate-800/90 border border-slate-700 p-3.5 rounded-xl shadow-lg flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleSaveAllQuotes}
-            className="bg-slate-700 hover:bg-slate-600 text-slate-200 hover:text-white font-semibold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 border border-slate-600 transition-colors shadow-sm"
-            title="Yapılan tüm teklif fiyatlarını taslak olarak kaydeder"
+            disabled={Boolean(bulkProgress) || activeTargetCount === 0}
+            onClick={handleBulkDownloadZip}
+            className="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-bold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 shadow-md transition-all active:scale-95"
+            title="Her firmanın PDF teklifini tek bir ZIP dosyası içinde ayrı ayrı indirir"
           >
-            <Save className="w-4 h-4 text-purple-400" />
-            <span>Tüm Teklifleri Kaydet</span>
+            <FolderArchive className="w-4 h-4" />
+            <span>Toplu PDF İndir (ZIP) ({activeTargetCount})</span>
           </button>
 
           <button
             type="button"
+            disabled={Boolean(bulkProgress) || activeTargetCount === 0}
+            onClick={handleBulkSendQuotes}
+            className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 shadow-md transition-all active:scale-95"
+            title="Öncelik WhatsApp, telefon yoksa E-posta ile PDF teklif gönderir"
+          >
+            <Send className="w-4 h-4" />
+            <span>Toplu Gönder (WP / Mail) ({activeTargetCount})</span>
+          </button>
+
+          {selectedIds.size > 0 && (
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-xs text-slate-300 hover:text-white bg-slate-700/70 hover:bg-slate-700 px-2.5 py-2 rounded-lg border border-slate-600"
+            >
+              Seçimi Temizle ({selectedIds.size})
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={Boolean(bulkProgress) || isSavingAll || activeTargetCount === 0}
+            onClick={handleSaveAllQuotes}
+            className="bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-slate-200 hover:text-white font-semibold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 border border-slate-600 transition-colors"
+            title="Yapılan tüm teklif fiyatlarını taslak olarak sunucuya kaydeder"
+          >
+            <Save className="w-4 h-4 text-purple-400" />
+            <span>Teklifleri Kaydet</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={Boolean(bulkProgress) || activeTargetCount === 0}
             onClick={handleApproveAllQuotes}
-            className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs px-4 py-2 rounded-lg flex items-center gap-1.5 shadow-md shadow-emerald-900/30 transition-all active:scale-95"
+            className="bg-green-600 hover:bg-green-500 disabled:opacity-40 text-white font-bold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 shadow-md transition-all active:scale-95"
             title="Tüm teklif fiyatlarını onaylar ve firmaların ana sözleşme fiyatı yapar"
           >
             <CheckCircle className="w-4 h-4" />
@@ -667,205 +1149,257 @@ const Quotes = () => {
         </div>
       </div>
 
+      {/* ARAMA + FİLTRE + TABLO */}
       <div className="bg-slate-800/50 rounded-xl border border-slate-700/50 shadow-xl overflow-hidden backdrop-blur-sm">
-        <div className="p-4 border-b border-slate-700/50 flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 bg-slate-800/80">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="relative w-64">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                <input
-                  type="text"
-                  placeholder="Firma Ara..."
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-9 pr-4 py-2 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500 transition-all"
-                />
+        <div className="p-3.5 border-b border-slate-700/50 flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 bg-slate-800/80">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative w-64">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Firma Ara..."
+                value={searchTerm}
+                onChange={e => { setSearchTerm(e.target.value); setQuotePage(1); }}
+                className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-9 pr-4 py-1.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500 transition-all"
+              />
+            </div>
+
+            {groups.length > 0 && (
+              <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5">
+                <Filter className="w-4 h-4 text-slate-400" />
+                <select
+                  value={selectedGroup}
+                  onChange={e => { setSelectedGroup(e.target.value); setQuotePage(1); }}
+                  className="bg-transparent text-xs text-white outline-none cursor-pointer"
+                >
+                  <option value="ALL" className="bg-slate-900">Tüm Gruplar ({firms.length})</option>
+                  {groups.map(grp => (
+                    <option key={grp} value={grp} className="bg-slate-900">
+                      {grp} ({firms.filter(f => f.group === grp).length})
+                    </option>
+                  ))}
+                  <option value="UNGROUPED" className="bg-slate-900">Grupsuz Firmalar</option>
+                </select>
               </div>
+            )}
+          </div>
 
-              {groups.length > 0 && (
-                <div className="flex items-center gap-1.5 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5">
-                  <Filter className="w-4 h-4 text-slate-400" />
-                  <select
-                    value={selectedGroup}
-                    onChange={(e) => setSelectedGroup(e.target.value)}
-                    className="bg-transparent text-xs text-white outline-none cursor-pointer"
-                  >
-                    <option value="ALL" className="bg-slate-900">Tüm Gruplar ({firms.length})</option>
-                    {groups.map(grp => (
-                      <option key={grp} value={grp} className="bg-slate-900">
-                        {grp} ({firms.filter(f => f.group === grp).length})
-                      </option>
-                    ))}
-                    <option value="UNGROUPED" className="bg-slate-900">Grupsuz Firmalar</option>
-                  </select>
-                </div>
-              )}
-            </div>
-
-            <div className="text-xs text-slate-400">
-              Listelenen: <b className="text-white font-mono">{filteredFirms.length}</b> firma
-            </div>
+          <div className="text-xs text-slate-400">
+            Listelenen: <b className="text-white font-mono">{filteredFirms.length}</b> firma
+            {selectedIds.size > 0 && <span className="ml-2 text-blue-400">• Seçili: <b className="font-mono">{selectedIds.size}</b></span>}
+          </div>
         </div>
 
         <div className="w-full">
-            <table className="w-full text-left border-collapse table-fixed">
+          <table className="w-full text-left border-collapse table-fixed">
             <thead>
-                <tr className="bg-slate-900/50 text-slate-400 text-[10px] sm:text-[11px] uppercase tracking-wider border-b border-slate-700">
-                <th className="px-2 py-3 font-medium">Firma Adı & Durum</th>
+              <tr className="bg-slate-900/50 text-slate-400 text-[10px] sm:text-[11px] uppercase tracking-wider border-b border-slate-700">
+                <th className="px-2 py-3 w-9 text-center">
+                  <input
+                    type="checkbox"
+                    checked={allPageSelected}
+                    onChange={toggleSelectCurrentPage}
+                    title="Bu sayfadaki tüm firmaları seç / kaldır"
+                    className="rounded border-slate-600 bg-slate-900 accent-blue-500 cursor-pointer"
+                  />
+                </th>
+                <th className="px-2 py-3 font-medium">Firma Adı &amp; İletişim</th>
                 <th className="px-2 py-3 font-medium text-center w-20 sm:w-24">Taban Kişi</th>
                 <th className="px-2 py-3 font-medium text-center w-24 sm:w-28">Taban Ücret (TL)</th>
                 <th className="px-2 py-3 font-medium text-center w-24 sm:w-28">Ekstra Kişi (TL)</th>
-                <th className="px-2 py-3 font-medium text-center w-20 sm:w-24">İşlemler</th>
-                </tr>
+                <th className="px-2 py-3 font-medium text-center w-28 sm:w-36">İşlemler</th>
+              </tr>
             </thead>
             <tbody className="divide-y divide-slate-700/50">
-                {filteredFirms.length === 0 ? (
+              {filteredFirms.length === 0 ? (
                 <tr>
-                    <td colSpan={5} className="px-6 py-8 text-center text-slate-400">
+                  <td colSpan={6} className="px-6 py-8 text-center text-slate-400">
                     Kayıtlı veya aranan kriterde uygun firma bulunamadı.
-                    </td>
+                  </td>
                 </tr>
-                ) : (
-                filteredFirms
-                  .slice(
-                    (Math.min(quotePage, Math.max(1, Math.ceil(filteredFirms.length / QUOTE_PAGE_SIZE))) - 1) * QUOTE_PAGE_SIZE,
-                    Math.min(quotePage, Math.max(1, Math.ceil(filteredFirms.length / QUOTE_PAGE_SIZE))) * QUOTE_PAGE_SIZE
-                  )
-                  .map(firm => {
-                    const q = quotes[firm.id];
-                    if (!q) return null;
-                    return (
-                    <tr key={firm.id} className="hover:bg-slate-700/30 transition-colors">
-                        <td className="px-2 py-3 align-middle overflow-hidden">
-                            <div className="text-xs sm:text-sm font-medium text-slate-200 truncate" title={firm.name}>{firm.name}</div>
-                            <div className="flex items-center gap-2 mt-1">
-                                <span className="text-[9px] sm:text-[10px] text-slate-500 truncate">Model: {q.currentModel}</span>
-                                {firm.quoteStatus === 'ONAYDA' && (
-                                    <span className="text-[9px] bg-yellow-500/20 text-yellow-300 px-1.5 py-0.5 rounded flex items-center gap-1">
-                                        <Clock size={10} /> Onay Bekliyor
-                                    </span>
-                                )}
-                                {firm.quoteStatus === 'ONAYLANDI' && (
-                                    <span className="text-[9px] bg-green-500/20 text-green-400 px-1.5 py-0.5 rounded flex items-center gap-1">
-                                        <CheckCircle size={10} /> Onaylandı
-                                    </span>
-                                )}
-                            </div>
-                        </td>
-                        <td className="px-2 py-3 align-middle">
-                            <div className="flex flex-col gap-1 items-center">
-                                <div className="text-[9px] sm:text-[11px] text-slate-400 line-through">{q.currentBasePersonLimit} Kişi</div>
-                                <input 
-                                    type="number"
-                                    min="0"
-                                    value={q.newBasePersonLimit || ''}
-                                    onChange={(e) => handleNewValueChange(firm.id, 'newBasePersonLimit', e.target.value)}
-                                    placeholder="Yeni"
-                                    className="w-full max-w-[4rem] sm:max-w-[5rem] bg-slate-900 border border-slate-600 text-white rounded px-1 py-1 text-[10px] sm:text-xs text-center focus:border-blue-500 outline-none"
-                                />
-                            </div>
-                        </td>
-                        <td className="px-2 py-3 align-middle">
-                            <div className="flex flex-col gap-1 items-center">
-                                <div className="text-[9px] sm:text-[11px] text-slate-400 line-through truncate w-full text-center" title={`${q.currentBaseFee.toLocaleString('tr-TR')} TL`}>{`${q.currentBaseFee.toLocaleString('tr-TR')} TL`}</div>
-                                <input 
-                                    type="number"
-                                    min="0"
-                                    value={q.newBaseFee || ''}
-                                    onChange={(e) => handleNewValueChange(firm.id, 'newBaseFee', e.target.value)}
-                                    placeholder="Yeni"
-                                    className="w-full max-w-[5rem] sm:max-w-[6rem] bg-slate-900 border border-slate-600 text-white rounded px-1 py-1 text-[10px] sm:text-xs text-center focus:border-blue-500 outline-none"
-                                />
-                            </div>
-                        </td>
-                        <td className="px-2 py-3 align-middle">
-                            <div className="flex flex-col gap-1 items-center">
-                                <div className="text-[9px] sm:text-[11px] text-slate-400 line-through truncate w-full text-center" title={`${q.currentExtraPersonFee.toLocaleString('tr-TR')} TL`}>{`${q.currentExtraPersonFee.toLocaleString('tr-TR')} TL`}</div>
-                                <input 
-                                    type="number"
-                                    min="0"
-                                    value={q.newExtraPersonFee || ''}
-                                    onChange={(e) => handleNewValueChange(firm.id, 'newExtraPersonFee', e.target.value)}
-                                    placeholder="Yeni"
-                                    className="w-full max-w-[5rem] sm:max-w-[6rem] bg-slate-900 border border-slate-600 text-white rounded px-1 py-1 text-[10px] sm:text-xs text-center focus:border-blue-500 outline-none"
-                                />
-                            </div>
-                        </td>
-                        <td className="px-2 py-3 align-middle text-center">
-                            <div className="flex gap-1.5 justify-center flex-wrap">
-                                <button 
-                                    onClick={() => handleDownloadSingleQuote(firm.id)} 
-                                    disabled={isGenerating === firm.id}
-                                    className={`${isGenerating === firm.id ? 'bg-slate-600' : 'bg-blue-600 hover:bg-blue-500'} text-white p-2 rounded-lg transition-colors inline-flex justify-center items-center`}
-                                    title="Fiyat Teklifi PDF İndir (İndirince Onaya Düşer)"
-                                >
-                                    <Download size={15} className={isGenerating === firm.id ? 'animate-pulse' : ''} />
-                                </button>
+              ) : (
+                pageFirms.map(firm => {
+                  const q = quotes[firm.id];
+                  if (!q) return null;
+                  const autoChannel = resolveFirmSendChannel(firm);
+                  const isBusyRow = isGenerating === firm.id || isSendingRowId === firm.id || isApprovingId === firm.id;
 
-                                <button 
-                                    onClick={() => openSendQuoteModal(firm, 'whatsapp')} 
-                                    className="bg-emerald-600 hover:bg-emerald-500 text-white p-2 rounded-lg transition-colors inline-flex justify-center items-center"
-                                    title="Fiyat Teklifini WhatsApp ile Gönder"
-                                >
-                                    <MessageSquare size={15} />
-                                </button>
+                  return (
+                    <tr key={firm.id} className={`hover:bg-slate-700/30 transition-colors ${selectedIds.has(firm.id) ? 'bg-blue-950/25' : ''}`}>
+                      <td className="px-2 py-2.5 text-center align-middle">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(firm.id)}
+                          onChange={() => toggleSelectFirm(firm.id)}
+                          className="rounded border-slate-600 bg-slate-900 accent-blue-500 cursor-pointer"
+                        />
+                      </td>
+                      <td className="px-2 py-2.5 align-middle overflow-hidden">
+                        <div className="text-xs sm:text-sm font-medium text-slate-200 truncate" title={firm.name}>{firm.name}</div>
+                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                          <span className="text-[9px] sm:text-[10px] text-slate-500 truncate">{q.currentModel}</span>
+                          {autoChannel === 'whatsapp' && (
+                            <span className="text-[9px] bg-emerald-500/15 text-emerald-300 px-1.5 py-0.5 rounded font-mono truncate max-w-[130px]" title={firm.phone}>
+                              WP
+                            </span>
+                          )}
+                          {autoChannel === 'email' && (
+                            <span className="text-[9px] bg-sky-500/15 text-sky-300 px-1.5 py-0.5 rounded truncate max-w-[150px]" title={firm.email}>
+                              Mail
+                            </span>
+                          )}
+                          {!autoChannel && (
+                            <span className="text-[9px] bg-rose-500/15 text-rose-300 px-1.5 py-0.5 rounded">
+                              İletişim Yok
+                            </span>
+                          )}
+                          {firm.quoteStatus === 'ONAYDA' && (
+                            <span className="text-[9px] bg-yellow-500/20 text-yellow-300 px-1.5 py-0.5 rounded flex items-center gap-1">
+                              <Clock size={9} /> Onay Bekliyor
+                            </span>
+                          )}
+                          {firm.quoteStatus === 'ONAYLANDI' && (
+                            <span className="text-[9px] bg-green-500/20 text-green-400 px-1.5 py-0.5 rounded flex items-center gap-1">
+                              <CheckCircle size={9} /> Onaylandı
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-2 py-2.5 align-middle">
+                        <div className="flex flex-col gap-1 items-center">
+                          <div className="text-[9px] sm:text-[11px] text-slate-400 line-through">{q.currentBasePersonLimit} Kişi</div>
+                          <input
+                            type="number"
+                            min="0"
+                            value={q.newBasePersonLimit === 0 ? '' : q.newBasePersonLimit}
+                            onChange={e => handleNewValueChange(firm.id, 'newBasePersonLimit', e.target.value)}
+                            placeholder="0"
+                            className="w-full max-w-[4rem] sm:max-w-[5rem] bg-slate-900 border border-slate-600 text-white rounded px-1 py-1 text-[10px] sm:text-xs text-center focus:border-blue-500 outline-none"
+                          />
+                        </div>
+                      </td>
+                      <td className="px-2 py-2.5 align-middle">
+                        <div className="flex flex-col gap-1 items-center">
+                          <div className="text-[9px] sm:text-[11px] text-slate-400 line-through truncate w-full text-center" title={`${q.currentBaseFee.toLocaleString('tr-TR')} TL`}>
+                            {q.currentBaseFee.toLocaleString('tr-TR')} TL
+                          </div>
+                          <input
+                            type="number"
+                            min="0"
+                            value={q.newBaseFee === 0 ? '' : q.newBaseFee}
+                            onChange={e => handleNewValueChange(firm.id, 'newBaseFee', e.target.value)}
+                            placeholder="0"
+                            className="w-full max-w-[5rem] sm:max-w-[6rem] bg-slate-900 border border-slate-600 text-white rounded px-1 py-1 text-[10px] sm:text-xs text-center focus:border-blue-500 outline-none"
+                          />
+                        </div>
+                      </td>
+                      <td className="px-2 py-2.5 align-middle">
+                        <div className="flex flex-col gap-1 items-center">
+                          <div className="text-[9px] sm:text-[11px] text-slate-400 line-through truncate w-full text-center" title={`${q.currentExtraPersonFee.toLocaleString('tr-TR')} TL`}>
+                            {q.currentExtraPersonFee.toLocaleString('tr-TR')} TL
+                          </div>
+                          <input
+                            type="number"
+                            min="0"
+                            value={q.newExtraPersonFee === 0 ? '' : q.newExtraPersonFee}
+                            onChange={e => handleNewValueChange(firm.id, 'newExtraPersonFee', e.target.value)}
+                            placeholder="0"
+                            className="w-full max-w-[5rem] sm:max-w-[6rem] bg-slate-900 border border-slate-600 text-white rounded px-1 py-1 text-[10px] sm:text-xs text-center focus:border-blue-500 outline-none"
+                          />
+                        </div>
+                      </td>
+                      <td className="px-2 py-2.5 align-middle text-center">
+                        <div className="flex gap-1 justify-center items-center flex-wrap">
+                          <button
+                            onClick={() => handleDownloadSingleQuote(firm.id)}
+                            disabled={isBusyRow || Boolean(bulkProgress)}
+                            className="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white p-1.5 rounded-lg transition-colors inline-flex justify-center items-center"
+                            title="PDF İndir (Teklif taslak kaydedilir, diğer satırlar silinmez)"
+                          >
+                            {isGenerating === firm.id ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                          </button>
 
-                                <button 
-                                    onClick={() => openSendQuoteModal(firm, 'email')} 
-                                    className="bg-sky-600 hover:bg-sky-500 text-white p-2 rounded-lg transition-colors inline-flex justify-center items-center"
-                                    title="Fiyat Teklifini E-Posta ile Gönder"
-                                >
-                                    <Mail size={15} />
-                                </button>
+                          {/* Tek Tuş Akıllı Gönderim: Öncelik Telefon (WP) -> E-posta -> Modal */}
+                          <button
+                            onClick={() => handleSmartSendQuote(firm)}
+                            disabled={isBusyRow || Boolean(bulkProgress)}
+                            className={`${
+                              autoChannel === 'whatsapp'
+                                ? 'bg-emerald-600 hover:bg-emerald-500'
+                                : autoChannel === 'email'
+                                  ? 'bg-sky-600 hover:bg-sky-500'
+                                  : 'bg-slate-600 hover:bg-slate-500'
+                            } disabled:opacity-40 text-white px-2 py-1.5 rounded-lg transition-colors inline-flex justify-center items-center gap-1 text-[10px] font-bold`}
+                            title={
+                              autoChannel === 'whatsapp'
+                                ? `Tek tık WhatsApp ile gönder (${firm.phone})`
+                                : autoChannel === 'email'
+                                  ? `Tek tık E-posta ile gönder (${firm.email})`
+                                  : 'İletişim bilgisi yok — bilgi girip göndermek için tıklayın'
+                            }
+                          >
+                            {isSendingRowId === firm.id ? (
+                              <Loader2 size={13} className="animate-spin" />
+                            ) : autoChannel === 'whatsapp' ? (
+                              <MessageSquare size={13} />
+                            ) : autoChannel === 'email' ? (
+                              <Mail size={13} />
+                            ) : (
+                              <Send size={13} />
+                            )}
+                            <span className="hidden sm:inline">
+                              {autoChannel === 'whatsapp' ? 'WP' : autoChannel === 'email' ? 'Mail' : 'Gönder'}
+                            </span>
+                          </button>
 
-                                {firm.quoteStatus === 'ONAYDA' && (
-                                    <button 
-                                        onClick={() => handleApproveQuote(firm.id)}
-                                        className="bg-green-600 hover:bg-green-500 text-white p-2 rounded-lg transition-colors inline-flex justify-center items-center"
-                                        title="Teklifi Onayla (Yeni Fiyatları Uygula)"
-                                    >
-                                        <CheckCircle size={15} />
-                                    </button>
-                                )}
-                            </div>
-                        </td>
+                          {firm.quoteStatus === 'ONAYDA' && (
+                            <button
+                              onClick={() => handleApproveQuote(firm.id)}
+                              disabled={isBusyRow || Boolean(bulkProgress)}
+                              className="bg-green-600 hover:bg-green-500 disabled:opacity-40 text-white p-1.5 rounded-lg transition-colors inline-flex justify-center items-center"
+                              title="Teklifi Onayla (Güncel tutarları firma kartına kalıcı işle)"
+                            >
+                              {isApprovingId === firm.id ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle size={14} />}
+                            </button>
+                          )}
+                        </div>
+                      </td>
                     </tr>
-                    );
+                  );
                 })
-                )}
+              )}
             </tbody>
-            </table>
+          </table>
         </div>
-        {filteredFirms.length > QUOTE_PAGE_SIZE && (() => {
-          const totalQuotePages = Math.max(1, Math.ceil(filteredFirms.length / QUOTE_PAGE_SIZE));
-          const safeQuotePage = Math.min(quotePage, totalQuotePages);
-          return (
-            <div className="flex items-center justify-between px-4 py-3 bg-slate-900/80 border-t border-slate-700 text-xs">
-              <span className="text-slate-400">
-                Toplam <b>{filteredFirms.length}</b> firma • Sayfa <b>{safeQuotePage}</b> / {totalQuotePages}
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setQuotePage(p => Math.max(1, p - 1))}
-                  disabled={safeQuotePage <= 1}
-                  className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
-                >
-                  Önceki
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setQuotePage(p => Math.min(totalQuotePages, p + 1))}
-                  disabled={safeQuotePage >= totalQuotePages}
-                  className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
-                >
-                  Sonraki
-                </button>
-              </div>
+
+        {filteredFirms.length > QUOTE_PAGE_SIZE && (
+          <div className="flex items-center justify-between px-4 py-3 bg-slate-900/80 border-t border-slate-700 text-xs">
+            <span className="text-slate-400">
+              Toplam <b>{filteredFirms.length}</b> firma • Sayfa <b>{safeQuotePage}</b> / {totalQuotePages}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setQuotePage(p => Math.max(1, p - 1))}
+                disabled={safeQuotePage <= 1}
+                className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+              >
+                Önceki
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuotePage(p => Math.min(totalQuotePages, p + 1))}
+                disabled={safeQuotePage >= totalQuotePages}
+                className="px-3 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 disabled:opacity-40"
+              >
+                Sonraki
+              </button>
             </div>
-          );
-        })()}
+          </div>
+        )}
       </div>
 
+      {/* ŞABLON DÜZENLEYİCİ */}
       {isEditorOpen && (
         <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-slate-800 rounded-xl shadow-2xl border border-slate-700 w-full max-w-4xl max-h-[90vh] flex flex-col">
@@ -874,39 +1408,36 @@ const Quotes = () => {
                 <Settings className="w-5 h-5 text-purple-400" />
                 Şablon Düzenleyici
               </h2>
-              <button 
-                onClick={() => setIsEditorOpen(false)}
-                className="text-slate-400 hover:text-white transition-colors"
-              >
+              <button onClick={() => setIsEditorOpen(false)} className="text-slate-400 hover:text-white transition-colors">
                 <X size={24} />
               </button>
             </div>
-            
+
             <div className="p-6 overflow-y-auto custom-scrollbar flex-1 space-y-6">
-                <div className="bg-blue-900/20 text-blue-300 p-4 rounded-lg border border-blue-900/50 text-sm">
-                    <strong>Kullanabileceğiniz Değişkenler:</strong> PDF oluşturulurken bu metinler otomatik olarak değiştirilir.
-                    <ul className="list-disc ml-5 mt-2 space-y-1">
-                        <li><code>{`{{FIRMA_ADI}}`}</code> : Tablodaki firmanın adı</li>
-                        <li><code>{`{{YIL}}`}</code> : Seçilen Teklif Yılı (Örn: 2026)</li>
-                        <li><code>{`{{ESKI_YIL}}`}</code> : Seçilen Teklif Yılı - 1 (Örn: 2025)</li>
-                    </ul>
-                </div>
+              <div className="bg-blue-900/20 text-blue-300 p-4 rounded-lg border border-blue-900/50 text-sm">
+                <strong>Kullanabileceğiniz Değişkenler:</strong> PDF oluşturulurken bu metinler otomatik olarak değiştirilir.
+                <ul className="list-disc ml-5 mt-2 space-y-1">
+                  <li><code>{`{{FIRMA_ADI}}`}</code> : Tablodaki firmanın adı</li>
+                  <li><code>{`{{YIL}}`}</code> : Seçilen Teklif Yılı (Örn: 2027)</li>
+                  <li><code>{`{{ESKI_YIL}}`}</code> : Seçilen Teklif Yılı - 1 (Örn: 2026)</li>
+                </ul>
+              </div>
 
-                <div className="space-y-2">
-                    <label className="text-sm font-medium text-slate-300 block">Üst Metin (Tablodan Önceki Kısım)</label>
-                    <div className="bg-white text-black rounded-lg overflow-hidden border border-slate-600">
-                        <ReactQuill theme="snow" value={introText} onChange={setIntroText} modules={modules} className="h-48" />
-                    </div>
-                    <div className="h-10"></div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium text-slate-300 block">Üst Metin (Tablodan Önceki Kısım)</label>
+                <div className="bg-white text-black rounded-lg overflow-hidden border border-slate-600">
+                  <ReactQuill theme="snow" value={introText} onChange={setIntroText} modules={modules} className="h-48" />
                 </div>
+                <div className="h-10"></div>
+              </div>
 
-                <div className="space-y-2">
-                    <label className="text-sm font-medium text-slate-300 block">Alt Metin (Tablodan Sonraki Kısım)</label>
-                    <div className="bg-white text-black rounded-lg overflow-hidden border border-slate-600">
-                        <ReactQuill theme="snow" value={footerText} onChange={setFooterText} modules={modules} className="h-48" />
-                    </div>
-                    <div className="h-10"></div>
+              <div className="space-y-2">
+                <label className="text-sm font-medium text-slate-300 block">Alt Metin (Tablodan Sonraki Kısım)</label>
+                <div className="bg-white text-black rounded-lg overflow-hidden border border-slate-600">
+                  <ReactQuill theme="snow" value={footerText} onChange={setFooterText} modules={modules} className="h-48" />
                 </div>
+                <div className="h-10"></div>
+              </div>
             </div>
 
             <div className="p-4 border-t border-slate-700 bg-slate-800/80 rounded-b-xl flex justify-end gap-3">
@@ -926,6 +1457,8 @@ const Quotes = () => {
           </div>
         </div>
       )}
+
+      {/* İLETİŞİM BİLGİSİ EKSİKSE HIZLI GÖNDERİM MODALI */}
       {sendModalFirm && (
         <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
           <div className="bg-slate-900 rounded-2xl shadow-2xl border border-slate-700 w-full max-w-xl flex flex-col overflow-hidden">
@@ -933,7 +1466,7 @@ const Quotes = () => {
               <div>
                 <h3 className="text-base font-bold text-white flex items-center gap-2">
                   <Send size={18} className="text-emerald-400" />
-                  <span>Fiyat Teklifini Gönder</span>
+                  <span>İletişim Bilgisi Gir ve Gönder</span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5 truncate max-w-md">{sendModalFirm.name}</p>
               </div>
@@ -946,7 +1479,6 @@ const Quotes = () => {
             </div>
 
             <div className="p-4 space-y-4 overflow-y-auto max-h-[75vh]">
-              {/* Kanal Seçimi */}
               <div>
                 <label className="text-xs font-semibold text-slate-400 block mb-1.5">Gönderim Kanalı</label>
                 <div className="grid grid-cols-3 gap-2">
@@ -989,7 +1521,6 @@ const Quotes = () => {
                 </div>
               </div>
 
-              {/* Telefon ve/veya E-Posta */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {(sendChannel === 'whatsapp' || sendChannel === 'both') && (
                   <div className={sendChannel === 'whatsapp' ? 'sm:col-span-2' : ''}>
