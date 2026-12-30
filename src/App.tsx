@@ -50,17 +50,41 @@ const App = () => {
           handleLogout();
           return;
       }
-      setIsInitializing(true);
+      const hasCachedData = Boolean(
+          localStorage.getItem('osgb_firms') && localStorage.getItem('osgb_transactions')
+      );
       setError(null);
-      try {
-          await db.initData(true);
+      if (hasCachedData) {
+          // Önbellek varsa sayfayı anında aç, sunucudan arka planda sessizce eşitle
+          setIsInitializing(false);
           try {
-              const me = await db.getMe();
+              const [, me] = await Promise.all([
+                  db.initData(true),
+                  db.getMe().catch(() => null)
+              ]);
               if (me && me.username) {
                   localStorage.setItem('auth_username', me.username);
                   if (me.role) localStorage.setItem('auth_role', me.role);
               }
-          } catch (_) {}
+          } catch (e: any) {
+              console.error(e);
+              if (e.message === '401' || e.message === '403') {
+                  handleLogout();
+              }
+          }
+          return;
+      }
+
+      setIsInitializing(true);
+      try {
+          const [, me] = await Promise.all([
+              db.initData(true),
+              db.getMe().catch(() => null)
+          ]);
+          if (me && me.username) {
+              localStorage.setItem('auth_username', me.username);
+              if (me.role) localStorage.setItem('auth_role', me.role);
+          }
           setIsInitializing(false);
       } catch (e: any) {
           console.error(e);
@@ -80,10 +104,17 @@ const App = () => {
         // Socket.io for Real-Time Concurrency
         const socketUrl = process.env.NODE_ENV === 'development' ? 'http://localhost:5000' : undefined;
         const socket = io(socketUrl as any);
-        
-        socket.on('db_updated', () => {
-           db.initData();
-        });
+
+        // Toplu işlem sırasında ardışık db_updated olaylarını tek istekte birleştir
+        let dbSyncTimer: ReturnType<typeof setTimeout> | null = null;
+        const scheduleDbSync = () => {
+            if (dbSyncTimer) clearTimeout(dbSyncTimer);
+            dbSyncTimer = setTimeout(() => {
+                db.initData();
+            }, 2000);
+        };
+
+        socket.on('db_updated', scheduleDbSync);
 
         socket.on('transaction_approved', ({ id }) => {
            const transactionsStr = localStorage.getItem('osgb_transactions');
@@ -92,7 +123,7 @@ const App = () => {
                const updated = transactions.map((t: any) => t.id === id ? { ...t, status: 'APPROVED' } : t);
                localStorage.setItem('osgb_transactions', JSON.stringify(updated));
            }
-           db.initData(); 
+           scheduleDbSync();
         });
 
         // Listen for global logout event from db.ts
@@ -103,6 +134,7 @@ const App = () => {
         window.addEventListener('open_support', handleOpenSupport);
 
         return () => {
+            if (dbSyncTimer) clearTimeout(dbSyncTimer);
             socket.disconnect();
             window.removeEventListener('auth_error', handleAuthError);
             window.removeEventListener('open_support', handleOpenSupport);

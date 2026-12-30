@@ -1877,18 +1877,44 @@ async function getTableAsJSON(tableName) {
 // 1. API: Veritabanını Oku (GET)
 app.get('/api/data', authenticateToken, async (req, res) => {
     try {
-        const payload = {};
-        payload.osgb_firms = await getTableAsJSON('firms');
-        payload.osgb_transactions = await getTableAsJSON('transactions');
-        payload.osgb_preparation = await getTableAsJSON('preparation');
-        payload.osgb_expense_categories = await getTableAsJSON('expense_categories');
-        payload.osgb_expenses = await getTableAsJSON('expenses');
-        payload.osgb_external_health = await getTableAsJSON('external_health');
-        
-        const settingsRow = await db.get(`SELECT data FROM global_settings WHERE id = 1`);
+        const [
+            osgb_firms,
+            osgb_transactions,
+            osgb_preparation,
+            osgb_expense_categories,
+            osgb_expenses,
+            osgb_external_health,
+            settingsRow
+        ] = await Promise.all([
+            getTableAsJSON('firms'),
+            getTableAsJSON('transactions'),
+            getTableAsJSON('preparation'),
+            getTableAsJSON('expense_categories'),
+            getTableAsJSON('expenses'),
+            getTableAsJSON('external_health'),
+            db.get(`SELECT data FROM global_settings WHERE id = 1`)
+        ]);
+
+        const payload = {
+            osgb_firms,
+            osgb_transactions,
+            osgb_preparation,
+            osgb_expense_categories,
+            osgb_expenses,
+            osgb_external_health
+        };
         if (settingsRow) payload.osgb_global_settings = settingsRow.data;
 
-        res.json(payload);
+        const jsonStr = JSON.stringify(payload);
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Vary', 'Accept-Encoding');
+
+        if (String(req.headers['accept-encoding'] || '').includes('gzip')) {
+            const gzBuf = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'), { level: 6 });
+            res.setHeader('Content-Encoding', 'gzip');
+            return res.send(gzBuf);
+        }
+        return res.send(jsonStr);
     } catch (e) {
         res.status(500).json({ error: 'SQLite okuma hatası' });
     }
