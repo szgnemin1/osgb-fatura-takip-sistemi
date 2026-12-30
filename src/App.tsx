@@ -30,6 +30,9 @@ const App = () => {
   const [isSupportOpen, setIsSupportOpen] = useState(false);
 
   const handleLogin = (token: string) => {
+      if (token) localStorage.setItem('auth_token', token);
+      setError(null);
+      setIsInitializing(true);
       setIsAuthenticated(true);
   };
 
@@ -37,15 +40,20 @@ const App = () => {
       localStorage.removeItem('auth_token');
       localStorage.removeItem('auth_username');
       localStorage.removeItem('auth_role');
+      setError(null);
+      setIsInitializing(false);
       setIsAuthenticated(false);
   };
 
   const initApp = async () => {
-      if (!isAuthenticated) return;
+      if (!localStorage.getItem('auth_token')) {
+          handleLogout();
+          return;
+      }
       setIsInitializing(true);
       setError(null);
       try {
-          await db.initData();
+          await db.initData(true);
           try {
               const me = await db.getMe();
               if (me && me.username) {
@@ -122,9 +130,16 @@ const App = () => {
 
   if (isInitializing) {
       return (
-          <div className="h-screen w-screen bg-slate-950 flex flex-col items-center justify-center text-slate-300 gap-4">
+          <div className="h-screen w-screen bg-slate-950 flex flex-col items-center justify-center text-slate-300 gap-4 p-6 text-center">
               <Loader2 className="w-12 h-12 animate-spin text-blue-500" />
               <p className="animate-pulse">Veriler Yükleniyor...</p>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="mt-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 text-xs font-semibold transition-colors"
+              >
+                Giriş Ekranına Dön
+              </button>
           </div>
       );
   }
@@ -140,13 +155,22 @@ const App = () => {
                   <p className="text-slate-400 mt-2 max-w-md">{error}</p>
                   <p className="text-xs text-slate-600 mt-2">Bilgisayarınızın açık ve uygulamanın çalıştığından emin olun.</p>
               </div>
-              <button 
-                onClick={initApp}
-                className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-3 rounded-lg flex items-center gap-2 transition-all"
-              >
-                  <RefreshCw className="w-4 h-4" />
-                  Tekrar Dene
-              </button>
+              <div className="flex items-center gap-3 flex-wrap justify-center">
+                <button 
+                  onClick={initApp}
+                  className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-3 rounded-lg flex items-center gap-2 transition-all"
+                >
+                    <RefreshCw className="w-4 h-4" />
+                    Tekrar Dene
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-6 py-3 rounded-lg transition-all"
+                >
+                  Giriş Ekranına Dön
+                </button>
+              </div>
           </div>
       );
   }

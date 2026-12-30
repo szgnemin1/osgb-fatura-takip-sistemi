@@ -1017,6 +1017,51 @@ async function sendSecurityWhatsAppOtp(targetPhoneRaw, messageText) {
 }
 
 // --- LOGIN ENDPOINT ---
+// WhatsApp Giriş Onay Kodu (OTP) Açık/Kapalı Ayarı
+async function isWaLoginOtpEnabled() {
+    if (!db) return true;
+    try {
+        const row = await db.get("SELECT data FROM global_settings WHERE id = 1");
+        if (!row?.data) return true;
+        const parsed = JSON.parse(row.data);
+        return parsed.waLoginOtpEnabled !== false;
+    } catch (_) {
+        return true;
+    }
+}
+
+app.get('/api/auth/wa-otp-setting', authenticateToken, async (req, res) => {
+    try {
+        const enabled = await isWaLoginOtpEnabled();
+        res.json({ enabled });
+    } catch (e) {
+        res.status(500).json({ error: 'Ayar okunamadı: ' + e.message });
+    }
+});
+
+app.post('/api/auth/wa-otp-setting', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const enabled = req.body?.enabled === true || req.body?.enabled === 'true';
+        const row = await db.get("SELECT data FROM global_settings WHERE id = 1");
+        let globalSettings = {};
+        try { if (row?.data) globalSettings = JSON.parse(row.data); } catch (_) {}
+        globalSettings.waLoginOtpEnabled = enabled;
+        await db.run("INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)", [JSON.stringify(globalSettings)]);
+        await logAuditEvent(req, 'WA_LOGIN_OTP_TOGGLED', { enabled }, 'SUCCESS');
+        io.emit('db_updated');
+        res.json({
+            success: true,
+            enabled,
+            message: enabled
+                ? 'WhatsApp giriş onay kodu aktif edildi.'
+                : 'WhatsApp giriş onay kodu kapatıldı. Artık girişte WhatsApp kodu istenmez.'
+        });
+    } catch (e) {
+        res.status(500).json({ error: 'Ayar kaydedilemedi: ' + e.message });
+    }
+});
+
 app.post('/api/login', async (req, res) => {
     const { username, password } = req.body;
     const cleanUser = (username || '').trim();
@@ -1052,7 +1097,8 @@ app.post('/api/login', async (req, res) => {
     // 2. Şifre Doğru! WhatsApp Onay Kodu ve/veya Google Authenticator (2FA) Kontrolü:
     const hasGoogle2FA = Boolean(user.twoFactorEnabled && user.twoFactorSecret);
     const userWaPhone = formatPhoneForWhatsApp(user.phone);
-    const canSendWaOtp = Boolean(userWaPhone && isWaConnected && waSocket);
+    const waLoginOtpEnabled = await isWaLoginOtpEnabled();
+    const canSendWaOtp = Boolean(waLoginOtpEnabled && userWaPhone && isWaConnected && waSocket);
 
     if (canSendWaOtp || hasGoogle2FA) {
         const tempToken = jwt.sign(
@@ -1988,6 +2034,9 @@ app.post('/api/save', authenticateToken, async (req, res) => {
             }
             if (incomingSettings.waAntiBanConfig === undefined && existingSettings.waAntiBanConfig !== undefined) {
                 mergedSettings.waAntiBanConfig = existingSettings.waAntiBanConfig;
+            }
+            if (incomingSettings.waLoginOtpEnabled === undefined && existingSettings.waLoginOtpEnabled !== undefined) {
+                mergedSettings.waLoginOtpEnabled = existingSettings.waLoginOtpEnabled;
             }
             await db.run(`INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)`, JSON.stringify(mergedSettings));
         }

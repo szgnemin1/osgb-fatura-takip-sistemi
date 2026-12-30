@@ -66,6 +66,31 @@ const Settings = () => {
   const [disable2FAError, setDisable2FAError] = useState('');
   const [isSubmittingDisable2FA, setIsSubmittingDisable2FA] = useState(false);
 
+  // WhatsApp Giriş Onay Kodu (OTP) Aç/Kapa
+  const [waLoginOtpEnabled, setWaLoginOtpEnabled] = useState<boolean>(true);
+  const [isTogglingWaOtp, setIsTogglingWaOtp] = useState(false);
+
+  const loadWaOtpSetting = async () => {
+    try {
+      const res = await db.getWaLoginOtpSetting();
+      setWaLoginOtpEnabled(res.enabled !== false);
+    } catch (_) {}
+  };
+
+  const handleToggleWaLoginOtp = async () => {
+    setIsTogglingWaOtp(true);
+    try {
+      const nextVal = !waLoginOtpEnabled;
+      const res = await db.setWaLoginOtpSetting(nextVal);
+      setWaLoginOtpEnabled(res.enabled);
+      alert(res.message || (res.enabled ? 'WhatsApp giriş onay kodu açıldı.' : 'WhatsApp giriş onay kodu kapatıldı.'));
+    } catch (err: any) {
+      alert(err.message || 'WhatsApp giriş ayarı güncellenemedi.');
+    } finally {
+      setIsTogglingWaOtp(false);
+    }
+  };
+
   // Yeni Kullanıcı Ekleme Modalı State
   const [showAddModal, setShowAddModal] = useState(false);
   const [addUsername, setAddUsername] = useState('');
@@ -236,6 +261,7 @@ const Settings = () => {
       loadMe();
     };
     window.addEventListener('auth_user_updated', handleUserUpdate);
+    loadWaOtpSetting();
     return () => window.removeEventListener('auth_user_updated', handleUserUpdate);
   }, []);
 
@@ -915,6 +941,64 @@ const Settings = () => {
                     <span>Google Authenticator'ı Aktif Et</span>
                   </button>
                 )}
+              </div>
+            </div>
+          </section>
+
+          {/* B2) WHATSAPP GİRİŞ ONAY KODU (AÇ / KAPA) */}
+          <section className={`border rounded-2xl p-6 shadow-xl ${
+            waLoginOtpEnabled
+              ? 'bg-slate-900/80 border-slate-800'
+              : 'bg-amber-950/20 border-amber-500/35'
+          }`}>
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+              <div className="flex items-start gap-3">
+                <div className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                  waLoginOtpEnabled
+                    ? 'bg-emerald-600/10 border-emerald-500/30 text-emerald-400'
+                    : 'bg-amber-600/10 border-amber-500/30 text-amber-400'
+                }`}>
+                  {waLoginOtpEnabled ? <ShieldCheck className="w-5 h-5" /> : <ShieldOff className="w-5 h-5" />}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-base sm:text-lg font-bold text-white">WhatsApp Giriş Onay Kodu</h3>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      waLoginOtpEnabled
+                        ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                        : 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                    }`}>
+                      {waLoginOtpEnabled ? 'Aktif' : 'Kapalı'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1 max-w-2xl leading-relaxed">
+                    {waLoginOtpEnabled
+                      ? 'Aktifken sisteme girişte WhatsApp hattı bağlıysa telefonunuza 6 haneli onay kodu gönderilir. WhatsApp kısıtlaması varken girişte kilitlenmemek için kapatabilirsiniz.'
+                      : 'Kapalı olduğu için giriş yaparken WhatsApp onay kodu istenmez. Google Authenticator aktifse onun kodu istenir; değilse kullanıcı adı ve şifreyle doğrudan giriş yapılır.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="shrink-0 w-full sm:w-auto">
+                <button
+                  type="button"
+                  disabled={isTogglingWaOtp}
+                  onClick={handleToggleWaLoginOtp}
+                  className={`w-full sm:w-auto px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer ${
+                    waLoginOtpEnabled
+                      ? 'border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-900/30'
+                  }`}
+                >
+                  {isTogglingWaOtp ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : waLoginOtpEnabled ? (
+                    <ShieldOff className="w-4 h-4" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4" />
+                  )}
+                  <span>{waLoginOtpEnabled ? 'WhatsApp Giriş Kodunu Kapat' : 'WhatsApp Giriş Kodunu Aç'}</span>
+                </button>
               </div>
             </div>
           </section>

@@ -36,9 +36,26 @@ export const fetchWithAuth = async (url: string, options: RequestInit = {}) => {
         ...options.headers,
         'Authorization': `Bearer ${token}`
     };
-    
-    const response = await fetch(url, { ...options, headers });
-    
+
+    const controller = !options.signal ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 15000) : null;
+
+    let response: Response;
+    try {
+        response = await fetch(url, {
+            ...options,
+            headers,
+            signal: options.signal || controller?.signal
+        });
+    } catch (err: any) {
+        if (err && err.name === 'AbortError') {
+            throw new Error('Sunucu yanıt vermedi (zaman aşımı). Lütfen bağlantınızı kontrol edip tekrar deneyin.');
+        }
+        throw err;
+    } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+    }
+
     if (response.status === 401 || response.status === 403) {
         window.dispatchEvent(new Event('auth_error'));
         throw new Error(response.status.toString());
@@ -1661,6 +1678,24 @@ export const db = {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Anti-Ban ayarları kaydedilemedi.');
+    return data;
+  },
+
+  getWaLoginOtpSetting: async (): Promise<{ enabled: boolean }> => {
+    const res = await fetchWithAuth('/api/auth/wa-otp-setting');
+    const data = await res.json().catch(() => ({ enabled: true }));
+    if (!res.ok) throw new Error(data.error || 'WhatsApp giriş ayarı alınamadı.');
+    return data;
+  },
+
+  setWaLoginOtpSetting: async (enabled: boolean): Promise<{ success: boolean; enabled: boolean; message?: string }> => {
+    const res = await fetchWithAuth('/api/auth/wa-otp-setting', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'WhatsApp giriş ayarı kaydedilemedi.');
     return data;
   }
 };
