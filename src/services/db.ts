@@ -1510,5 +1510,20 @@ export const db = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Otomatik gönderim durumu değiştirilemedi.');
     return data;
+  },
+
+  saveReconciliationSchedules: async (
+    schedules: Record<'Q1' | 'Q2' | 'Q3' | 'Q4', { initial: string; reminder1: string; reminder2: string; reminder3: string }> | null,
+    reset = false,
+    year?: number
+  ): Promise<{ success: boolean; year: number; schedules: QuarterScheduleInfo[]; customSchedules: Record<'Q1' | 'Q2' | 'Q3' | 'Q4', { initial: string; reminder1: string; reminder2: string; reminder3: string }> | null; message?: string }> => {
+    const res = await fetchWithAuth('/api/reconciliation/schedules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ schedules, reset, year })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Takvim tarihleri kaydedilemedi.');
+    return data;
   }
 };

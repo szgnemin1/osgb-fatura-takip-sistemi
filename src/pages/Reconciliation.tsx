@@ -28,6 +28,15 @@ export const Reconciliation: React.FC = () => {
   const [isTogglingAutopilot, setIsTogglingAutopilot] = useState(false);
   const [showManualTools, setShowManualTools] = useState(false);
   const [showAutopilotLogsModal, setShowAutopilotLogsModal] = useState(false);
+  const [showAutopilotSettingsModal, setShowAutopilotSettingsModal] = useState(false);
+  const [isSavingSchedules, setIsSavingSchedules] = useState(false);
+  const [scheduleError, setScheduleError] = useState('');
+  const [scheduleDraft, setScheduleDraft] = useState<Record<'Q1' | 'Q2' | 'Q3' | 'Q4', { initial: string; reminder1: string; reminder2: string; reminder3: string }>>({
+    Q1: { initial: '', reminder1: '', reminder2: '', reminder3: '' },
+    Q2: { initial: '', reminder1: '', reminder2: '', reminder3: '' },
+    Q3: { initial: '', reminder1: '', reminder2: '', reminder3: '' },
+    Q4: { initial: '', reminder1: '', reminder2: '', reminder3: '' }
+  });
   
   // Şablon Önizleme Modalı
   const [previewStage, setPreviewStage] = useState<ReconciliationStage | null>(null);
@@ -302,25 +311,91 @@ export const Reconciliation: React.FC = () => {
   };
 
   const handleToggleAutopilot = async () => {
-    const currentlyActive = autopilotStatus ? autopilotStatus.autopilotActive !== false : true;
+    const currentlyActive = autopilotStatus ? autopilotStatus.autopilotActive === true : false;
     const nextEnabled = !currentlyActive;
-    const confirmText = nextEnabled
-      ? 'Otomatik mutabakat gönderimini DEVREYE ALMAK istiyor musunuz?\nSistem çeyrek dönem yasal takviminde firmalara otomatik gönderim ve hatırlatma yapacaktır.'
-      : 'Otomatik mutabakat gönderimini İPTAL ETMEK (durdurmak) istiyor musunuz?\nOtomatik gönderim ve hatırlatmalar siz tekrar devreye alana kadar yapılmayacaktır. Manuel gönderim yapmaya devam edebilirsiniz.';
-    if (!window.confirm(confirmText)) return;
 
     setIsTogglingAutopilot(true);
     setErrorMsg('');
     setSuccessMsg('');
     try {
       const res = await db.toggleAutopilot(nextEnabled);
-      setAutopilotStatus(prev => prev ? { ...prev, autopilotActive: res.autopilotActive } : prev);
+      setAutopilotStatus(prev => ({
+        autopilotActive: res.autopilotActive,
+        today: prev?.today || new Date().toISOString().slice(0, 10),
+        connections: prev?.connections || {
+          whatsapp: { connected: false, phoneNumber: null },
+          smtp: { configured: false, host: null, user: null },
+          telegram: { configured: false, botUsername: null, allowedUsersCount: 0 },
+          managerPhone: null
+        },
+        nextScheduledEvent: prev?.nextScheduledEvent || null,
+        recentLogs: prev?.recentLogs || []
+      }));
       await loadAutopilotStatus();
-      setSuccessMsg(res.message || (nextEnabled ? 'Otomatik gönderim devreye alındı.' : 'Otomatik gönderim iptal edildi.'));
+      setSuccessMsg(res.message || (nextEnabled ? 'Otomatik gönderim devreye alındı.' : 'Otomatik gönderim kapatıldı.'));
     } catch (e: any) {
       setErrorMsg(e.message || 'Otomatik gönderim durumu değiştirilemedi.');
     } finally {
       setIsTogglingAutopilot(false);
+    }
+  };
+
+  const buildDraftFromSchedules = (list: QuarterScheduleInfo[]) => {
+    const next: Record<'Q1' | 'Q2' | 'Q3' | 'Q4', { initial: string; reminder1: string; reminder2: string; reminder3: string }> = {
+      Q1: { initial: '', reminder1: '', reminder2: '', reminder3: '' },
+      Q2: { initial: '', reminder1: '', reminder2: '', reminder3: '' },
+      Q3: { initial: '', reminder1: '', reminder2: '', reminder3: '' },
+      Q4: { initial: '', reminder1: '', reminder2: '', reminder3: '' }
+    };
+    for (const q of list || []) {
+      const getD = (stName: string) => {
+        const s = q.stages.find(x => x.stage === stName);
+        return s ? (s.adjustedDate || s.targetDate || '') : '';
+      };
+      next[q.quarterKey] = {
+        initial: getD('INITIAL'),
+        reminder1: getD('REMINDER_1'),
+        reminder2: getD('REMINDER_2'),
+        reminder3: getD('FINAL_NOTICE')
+      };
+    }
+    return next;
+  };
+
+  const openAutopilotSettingsModal = async () => {
+    setScheduleError('');
+    try {
+      const year = new Date(selectedPeriod || new Date()).getFullYear() || new Date().getFullYear();
+      let list = quarterSchedules;
+      if (!list || list.length === 0) {
+        const res = await db.getReconciliationSchedules(year);
+        list = res.schedules || [];
+        setQuarterSchedules(list);
+      }
+      setScheduleDraft(buildDraftFromSchedules(list));
+    } catch (e: any) {
+      setScheduleError(e.message || 'Takvim tarihleri yüklenemedi.');
+    }
+    setShowAutopilotSettingsModal(true);
+  };
+
+  const handleSaveSchedules = async (reset = false) => {
+    setIsSavingSchedules(true);
+    setScheduleError('');
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const year = new Date(selectedPeriod || new Date()).getFullYear() || new Date().getFullYear();
+      const res = await db.saveReconciliationSchedules(reset ? null : scheduleDraft, reset, year);
+      setQuarterSchedules(res.schedules || []);
+      setScheduleDraft(buildDraftFromSchedules(res.schedules || []));
+      await loadAutopilotStatus();
+      setSuccessMsg(res.message || (reset ? 'Takvim varsayılana sıfırlandı.' : 'Gönderim ve hatırlatma tarihleri kaydedildi.'));
+      if (!reset) setShowAutopilotSettingsModal(false);
+    } catch (e: any) {
+      setScheduleError(e.message || 'Takvim tarihleri kaydedilemedi.');
+    } finally {
+      setIsSavingSchedules(false);
     }
   };
 
@@ -767,7 +842,7 @@ export const Reconciliation: React.FC = () => {
     }
   };
 
-  const isAutopilotActive = autopilotStatus ? autopilotStatus.autopilotActive !== false : true;
+  const isAutopilotActive = autopilotStatus ? autopilotStatus.autopilotActive === true : false;
 
   return (
     <div className="space-y-3.5 animate-in fade-in duration-200">
@@ -961,7 +1036,17 @@ export const Reconciliation: React.FC = () => {
             ) : (
               <Power className="w-3.5 h-3.5" />
             )}
-            <span>{isAutopilotActive ? 'Otomatik Gönderimi İptal Et' : 'Otomatik Gönderimi Devreye Al'}</span>
+            <span>{isAutopilotActive ? 'Otomatik Gönderimi Kapat' : 'Otomatik Gönderimi Devreye Al'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={openAutopilotSettingsModal}
+            className="px-2.5 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            title="Otomatik gönderim ve hatırlatma tarihlerini ayarla"
+          >
+            <Settings className="w-3.5 h-3.5 text-blue-400" />
+            <span>Ayarlar</span>
           </button>
 
           {isAutopilotActive && (
@@ -3067,6 +3152,133 @@ export const Reconciliation: React.FC = () => {
               >
                 Kapat
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* OTOPİLOT TAKVİM AYARLARI MODALI (4 KART × 4 TARİH) */}
+      {showAutopilotSettingsModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4 animate-fade-in">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between p-3.5 px-4 border-b border-slate-800 bg-slate-950/70">
+              <div className="flex items-center gap-2">
+                <Settings className="w-4 h-4 text-blue-400" />
+                <div>
+                  <h3 className="text-sm font-bold text-white">Otomatik Gönderim &amp; Hatırlatma Takvimi</h3>
+                  <p className="text-[11px] text-slate-400">Her karttaki 1. tarih <strong className="text-emerald-400">gönderim günü</strong>, diğer 3 tarih <strong className="text-amber-300">hatırlatma günleridir</strong>. Boş bırakılan hatırlatmalar atlanır.</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAutopilotSettingsModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto flex-1 space-y-3">
+              {scheduleError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{scheduleError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {(['Q1', 'Q2', 'Q3', 'Q4'] as const).map((qKey, qIdx) => {
+                  const labels: Record<'Q1' | 'Q2' | 'Q3' | 'Q4', string> = {
+                    Q1: '1. Kart — 1. Çeyrek (Q1)',
+                    Q2: '2. Kart — 2. Çeyrek (Q2)',
+                    Q3: '3. Kart — 3. Çeyrek (Q3)',
+                    Q4: '4. Kart — 4. Çeyrek (Q4)'
+                  };
+                  const subLabels: Record<'Q1' | 'Q2' | 'Q3' | 'Q4', string> = {
+                    Q1: '31 Mart kapanışı',
+                    Q2: '30 Haziran kapanışı',
+                    Q3: '30 Eylül kapanışı',
+                    Q4: '31 Aralık yıl sonu kapanışı'
+                  };
+                  const fields: Array<{ key: 'initial' | 'reminder1' | 'reminder2' | 'reminder3'; label: string; isInitial?: boolean }> = [
+                    { key: 'initial', label: '1. Gönderim Günü', isInitial: true },
+                    { key: 'reminder1', label: '2. 1. Hatırlatma' },
+                    { key: 'reminder2', label: '3. 2. Hatırlatma' },
+                    { key: 'reminder3', label: '4. 3. Hatırlatma' }
+                  ];
+                  const draft = scheduleDraft[qKey];
+                  return (
+                    <div key={qKey} className="rounded-xl border border-slate-700/80 bg-slate-950/60 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                        <div>
+                          <div className="text-xs font-extrabold text-white">{labels[qKey]}</div>
+                          <div className="text-[10.5px] text-slate-400">{subLabels[qKey]}</div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                          {qIdx + 1}/4
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {fields.map(f => (
+                          <label key={f.key} className="block space-y-1">
+                            <span className={`text-[10.5px] font-bold flex items-center gap-1 ${f.isInitial ? 'text-emerald-400' : 'text-amber-300'}`}>
+                              {f.isInitial ? <Send className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
+                              {f.label}
+                            </span>
+                            <input
+                              type="date"
+                              value={draft[f.key] || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setScheduleDraft(prev => ({
+                                  ...prev,
+                                  [qKey]: { ...prev[qKey], [f.key]: val }
+                                }));
+                              }}
+                              className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-white border outline-none transition-colors ${
+                                f.isInitial
+                                  ? 'border-emerald-500/50 focus:border-emerald-400'
+                                  : 'border-slate-700 focus:border-amber-400'
+                              }`}
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="p-3 px-4 border-t border-slate-800 bg-slate-950/60 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => handleSaveSchedules(true)}
+                disabled={isSavingSchedules}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold disabled:opacity-50"
+              >
+                Varsayılanlara Sıfırla
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAutopilotSettingsModal(false)}
+                  disabled={isSavingSchedules}
+                  className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
+                >
+                  İptal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveSchedules(false)}
+                  disabled={isSavingSchedules}
+                  className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {isSavingSchedules ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  <span>Kaydet</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

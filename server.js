@@ -1938,6 +1938,12 @@ app.post('/api/save', authenticateToken, async (req, res) => {
             if (incomingSettings.reconciliationManagerPhone === undefined && existingSettings.reconciliationManagerPhone !== undefined) {
                 mergedSettings.reconciliationManagerPhone = existingSettings.reconciliationManagerPhone;
             }
+            if (incomingSettings.reconciliationAutopilotEnabled === undefined && existingSettings.reconciliationAutopilotEnabled !== undefined) {
+                mergedSettings.reconciliationAutopilotEnabled = existingSettings.reconciliationAutopilotEnabled;
+            }
+            if (incomingSettings.reconciliationSchedules === undefined && existingSettings.reconciliationSchedules !== undefined) {
+                mergedSettings.reconciliationSchedules = existingSettings.reconciliationSchedules;
+            }
             await db.run(`INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)`, JSON.stringify(mergedSettings));
         }
 
@@ -4699,7 +4705,7 @@ function getBaseUrl(req) {
 
 
 // 4 Çeyrek Dönem Mutabakat Takvimi ve Hafta Sonu Dengeleme Motoru
-function getQuarterSchedules(year = new Date().getFullYear()) {
+function getQuarterSchedules(year = new Date().getFullYear(), customSchedules = null) {
     const quarters = [
         {
             quarterKey: 'Q1',
@@ -4867,9 +4873,45 @@ function getQuarterSchedules(year = new Date().getFullYear()) {
         }
     ];
 
-    // Hafta Sonu Dengelemesi (Cumartesi -> Cuma, Pazar -> Pazartesi)
+    const stageToCustomKey = {
+        INITIAL: 'initial',
+        REMINDER_1: 'reminder1',
+        REMINDER_2: 'reminder2',
+        FINAL_NOTICE: 'reminder3'
+    };
+    const isIsoDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '').trim());
+    const fmtTrShort = (iso) => {
+        const [y, m, d] = iso.split('-');
+        return `${d}.${m}.${y}`;
+    };
+
+    // Özel tarih ayarlarını uygula veya varsayılan tarihlerde hafta sonu dengelemesi yap
     for (const q of quarters) {
+        const qCustom = customSchedules && typeof customSchedules === 'object' ? customSchedules[q.quarterKey] : null;
         for (const st of q.stages) {
+            const cKey = stageToCustomKey[st.stage];
+            const hasCustomField = qCustom && cKey && Object.prototype.hasOwnProperty.call(qCustom, cKey);
+            if (hasCustomField) {
+                const rawVal = String(qCustom[cKey] || '').trim();
+                if (!rawVal) {
+                    st.targetDate = '';
+                    st.adjustedDate = '';
+                    st.targetDesc = 'Kapalı';
+                    st.weekendNote = 'Bu hatırlatma tarihi boş bırakıldı (pasif).';
+                    st.isCustom = true;
+                    st.disabled = true;
+                    continue;
+                }
+                if (isIsoDate(rawVal)) {
+                    st.targetDate = rawVal;
+                    st.adjustedDate = rawVal;
+                    st.targetDesc = fmtTrShort(rawVal);
+                    st.weekendNote = 'Özel tarih ayarı';
+                    st.isCustom = true;
+                    st.disabled = false;
+                    continue;
+                }
+            }
             const d = new Date(st.targetDate + 'T10:00:00');
             const dayOfWeek = d.getDay();
             if (dayOfWeek === 6) {
@@ -7388,18 +7430,72 @@ app.get('/api/mutabakat/dispute-file/:token', async (req, res) => {
 
 
 // 4 Çeyrek Dönem Mutabakat Takvimini Getir
-app.get('/api/reconciliation/schedules', authenticateToken, (req, res) => {
+app.get('/api/reconciliation/schedules', authenticateToken, async (req, res) => {
     try {
         const year = parseInt(req.query.year, 10) || new Date().getFullYear();
-        const schedules = getQuarterSchedules(year);
-        res.json({ year, schedules });
+        const customSchedules = await getSavedReconciliationSchedules();
+        const schedules = getQuarterSchedules(year, customSchedules);
+        res.json({ year, schedules, customSchedules });
     } catch (e) {
         res.status(500).json({ error: 'Takvim hesaplanamadı: ' + e.message });
     }
 });
 
+// 4 Çeyrek Dönem Özel Gönderim & Hatırlatma Tarihlerini Kaydet / Sıfırla
+app.post('/api/reconciliation/schedules', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const year = parseInt(req.body?.year, 10) || new Date().getFullYear();
+        const reset = req.body?.reset === true;
+        const incoming = req.body?.schedules;
+
+        const settingsRow = await db.get("SELECT data FROM global_settings WHERE id = 1");
+        let globalSettings = {};
+        try { if (settingsRow?.data) globalSettings = JSON.parse(settingsRow.data); } catch (_) {}
+
+        let savedSchedules = null;
+        if (reset) {
+            delete globalSettings.reconciliationSchedules;
+        } else {
+            if (!incoming || typeof incoming !== 'object') {
+                return res.status(400).json({ error: 'Geçersiz takvim verisi.' });
+            }
+            const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+            const qKeys = ['Q1', 'Q2', 'Q3', 'Q4'];
+            const fKeys = ['initial', 'reminder1', 'reminder2', 'reminder3'];
+            savedSchedules = {};
+            for (const qk of qKeys) {
+                const qObj = incoming[qk] && typeof incoming[qk] === 'object' ? incoming[qk] : {};
+                savedSchedules[qk] = {};
+                for (const fk of fKeys) {
+                    const val = String(qObj[fk] || '').trim();
+                    if (val && !dateRe.test(val)) {
+                        return res.status(400).json({ error: `${qk} kartında geçersiz tarih formatı (${val}). YYYY-AA-GG kullanın.` });
+                    }
+                    savedSchedules[qk][fk] = val;
+                }
+            }
+            globalSettings.reconciliationSchedules = savedSchedules;
+        }
+
+        await db.run("INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)", [JSON.stringify(globalSettings)]);
+        await logAuditEvent(req, 'RECONCILIATION_SCHEDULES_UPDATED', { reset, schedules: savedSchedules }, 'SUCCESS');
+        io.emit('db_updated');
+
+        res.json({
+            success: true,
+            year,
+            customSchedules: savedSchedules,
+            schedules: getQuarterSchedules(year, savedSchedules),
+            message: reset ? 'Takvim tarihleri varsayılana sıfırlandı.' : 'Gönderim ve hatırlatma tarihleri kaydedildi.'
+        });
+    } catch (e) {
+        res.status(500).json({ error: 'Takvim kaydedilemedi: ' + e.message });
+    }
+});
+
 // --- CARİ MUTABAKAT OTOMATİK OTOPİLOT MOTORU ---
-// 4 Çeyrek Dönem Takvimine (8-17-24-28 Nisan/Temmuz/Ekim, 10-19-25-29 Ocak) göre
+// 4 Çeyrek Dönem Takvimine (varsayılan veya kullanıcı ayarlı tarihler) göre
 // tam otomatik ilk gönderim ve hatırlatmaları yönetir.
 // Gönderim öncesinde bağlantı sorunu (WhatsApp/SMTP) varsa yetkililere Telegram'dan bildirim iletir.
 // Otomatik gönderim (Otopilot) açık/kapalı ayarı
@@ -7412,6 +7508,20 @@ async function isReconciliationAutopilotEnabled() {
         return parsed.reconciliationAutopilotEnabled !== false;
     } catch (_) {
         return true;
+    }
+}
+
+async function getSavedReconciliationSchedules() {
+    if (!db) return null;
+    try {
+        const settingsRow = await db.get("SELECT data FROM global_settings WHERE id = 1");
+        if (!settingsRow?.data) return null;
+        const parsed = JSON.parse(settingsRow.data);
+        return parsed.reconciliationSchedules && typeof parsed.reconciliationSchedules === 'object'
+            ? parsed.reconciliationSchedules
+            : null;
+    } catch (_) {
+        return null;
     }
 }
 
@@ -7433,17 +7543,18 @@ async function runReconciliationAutopilot(forceCheck = false) {
         const todayStr = nowTR.toISOString().slice(0, 10);
         const currentYear = nowTR.getFullYear();
 
-        // Cari yıl ve bir önceki yıl (Ocak ayı Q4 takibi için) takvimlerini al
+        // Özel takvim ayarları varsa uygula (cari yıl ve bir önceki yıl Q4 takibi için)
+        const customSchedules = await getSavedReconciliationSchedules();
         const allSchedules = [
-            ...getQuarterSchedules(currentYear),
-            ...getQuarterSchedules(currentYear - 1)
+            ...getQuarterSchedules(currentYear, customSchedules),
+            ...getQuarterSchedules(currentYear - 1, customSchedules)
         ];
 
         // Bugün çalışması gereken aşamaları bul
         const matchingTasks = [];
         for (const q of allSchedules) {
             for (const st of q.stages) {
-                if (st.adjustedDate === todayStr) {
+                if (st.adjustedDate && st.adjustedDate === todayStr) {
                     matchingTasks.push({ quarter: q, stage: st });
                 }
             }
@@ -7588,32 +7699,38 @@ app.get('/api/reconciliation/autopilot-status', authenticateToken, async (req, r
         const todayStr = nowTR.toISOString().slice(0, 10);
         const currentYear = nowTR.getFullYear();
 
+        const customSchedules = await getSavedReconciliationSchedules();
         const allSchedules = [
-            ...getQuarterSchedules(currentYear),
-            ...getQuarterSchedules(currentYear + 1)
+            ...getQuarterSchedules(currentYear, customSchedules),
+            ...getQuarterSchedules(currentYear + 1, customSchedules)
         ];
 
-        // Gelecek ilk görevi bul
-        let nextEvent = null;
+        // Gelecek tüm aktif görevleri topla ve en erken tarihe göre sırala
+        const candidates = [];
         for (const q of allSchedules) {
             for (const st of q.stages) {
-                if (st.adjustedDate >= todayStr) {
-                    const daysRemaining = Math.max(0, Math.ceil((new Date(st.adjustedDate + 'T00:00:00').getTime() - new Date(todayStr + 'T00:00:00').getTime()) / (1000 * 60 * 60 * 24)));
-                    nextEvent = {
-                        quarterKey: q.quarterKey,
-                        quarterName: q.quarterName,
-                        cutoffDate: q.cutoffDate,
-                        stage: st.stage,
-                        stageName: st.name,
-                        targetDate: st.adjustedDate,
-                        daysRemaining,
-                        isToday: st.adjustedDate === todayStr,
-                        ruleDesc: st.ruleDesc
-                    };
-                    break;
+                if (st.adjustedDate && st.adjustedDate >= todayStr) {
+                    candidates.push({ quarter: q, stage: st });
                 }
             }
-            if (nextEvent) break;
+        }
+        candidates.sort((a, b) => a.stage.adjustedDate.localeCompare(b.stage.adjustedDate));
+
+        let nextEvent = null;
+        if (candidates.length > 0) {
+            const { quarter: q, stage: st } = candidates[0];
+            const daysRemaining = Math.max(0, Math.ceil((new Date(st.adjustedDate + 'T00:00:00').getTime() - new Date(todayStr + 'T00:00:00').getTime()) / (1000 * 60 * 60 * 24)));
+            nextEvent = {
+                quarterKey: q.quarterKey,
+                quarterName: q.quarterName,
+                cutoffDate: q.cutoffDate,
+                stage: st.stage,
+                stageName: st.name,
+                targetDate: st.adjustedDate,
+                daysRemaining,
+                isToday: st.adjustedDate === todayStr,
+                ruleDesc: st.ruleDesc
+            };
         }
 
         const isWaHealthy = Boolean(isWaConnected && waSocket);
@@ -7659,10 +7776,10 @@ app.get('/api/reconciliation/autopilot-status', authenticateToken, async (req, r
 });
 
 // Otopilot Otomatik Gönderimi İptal Et / Devreye Al
-app.post('/api/reconciliation/autopilot-toggle', authenticateToken, requireAdmin, async (req, res) => {
+app.post('/api/reconciliation/autopilot-toggle', authenticateToken, async (req, res) => {
     try {
         if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
-        const nextEnabled = Boolean(req.body?.enabled);
+        const nextEnabled = req.body?.enabled === true || req.body?.enabled === 'true';
 
         const settingsRow = await db.get("SELECT data FROM global_settings WHERE id = 1");
         let globalSettings = {};
