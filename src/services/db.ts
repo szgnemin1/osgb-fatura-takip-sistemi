@@ -1525,5 +1525,66 @@ export const db = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Takvim tarihleri kaydedilemedi.');
     return data;
+  },
+
+  getLatestBulkJob: async (kind: 'QUOTE' | 'RECONCILIATION'): Promise<{ job: any | null }> => {
+    const res = await fetchWithAuth(`/api/bulk-jobs/latest?kind=${encodeURIComponent(kind)}`);
+    const data = await res.json().catch(() => ({ job: null }));
+    if (!res.ok) throw new Error(data.error || 'Kuyruk durumu alınamadı.');
+    return data;
+  },
+
+  pauseBulkJob: async (jobId: string): Promise<{ success: boolean; job: any }> => {
+    const res = await fetchWithAuth(`/api/bulk-jobs/${encodeURIComponent(jobId)}/pause`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Gönderim durdurulamadı.');
+    return data;
+  },
+
+  resumeBulkJob: async (jobId: string, retryFailed = true): Promise<{ success: boolean; job: any }> => {
+    const res = await fetchWithAuth(`/api/bulk-jobs/${encodeURIComponent(jobId)}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ retryFailed })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Gönderim devam ettirilemedi.');
+    return data;
+  },
+
+  clearBulkJob: async (jobId: string): Promise<{ success: boolean }> => {
+    const res = await fetchWithAuth(`/api/bulk-jobs/${encodeURIComponent(jobId)}/clear`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Kuyruk temizlenemedi.');
+    return data;
+  },
+
+  createQuoteBulkQueue: async (title: string, totalCount: number): Promise<{ success: boolean; jobId: string }> => {
+    const res = await fetchWithAuth('/api/quotes/bulk-queue/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, totalCount })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Teklif kuyruğu oluşturulamadı.');
+    return data;
+  },
+
+  appendQuoteBulkQueue: async (jobId: string, items: any[]): Promise<{ success: boolean; added: number; job: any }> => {
+    const res = await fetchWithAuth(`/api/quotes/bulk-queue/${encodeURIComponent(jobId)}/append`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Teklifler kuyruğa eklenemedi.');
+    return data;
+  },
+
+  startQuoteBulkQueue: async (jobId: string): Promise<{ success: boolean; job: any; message?: string }> => {
+    const res = await fetchWithAuth(`/api/quotes/bulk-queue/${encodeURIComponent(jobId)}/start`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Arka plan teklif gönderimi başlatılamadı.');
+    return data;
   }
 };

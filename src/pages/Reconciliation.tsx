@@ -28,6 +28,9 @@ export const Reconciliation: React.FC = () => {
   const [isTogglingAutopilot, setIsTogglingAutopilot] = useState(false);
   const [showManualTools, setShowManualTools] = useState(false);
   const [showAutopilotLogsModal, setShowAutopilotLogsModal] = useState(false);
+  const [reconBulkJob, setReconBulkJob] = useState<any | null>(null);
+  const [isControllingReconJob, setIsControllingReconJob] = useState(false);
+  const prevReconJobRef = React.useRef<{ status: string | null; sent: number }>({ status: null, sent: 0 });
   const [showAutopilotSettingsModal, setShowAutopilotSettingsModal] = useState(false);
   const [isSavingSchedules, setIsSavingSchedules] = useState(false);
   const [scheduleError, setScheduleError] = useState('');
@@ -283,6 +286,75 @@ export const Reconciliation: React.FC = () => {
       const res = await db.getReconciliationSettings();
       setManagerPhone(res.managerPhone || '');
     } catch (_) {}
+  };
+
+  const loadReconBulkJob = async () => {
+    try {
+      const res = await db.getLatestBulkJob('RECONCILIATION');
+      const job = res?.job || null;
+      const prev = prevReconJobRef.current;
+      const newSent = Number(job?.sent_count) || 0;
+      prevReconJobRef.current = { status: job?.status || null, sent: newSent };
+      setReconBulkJob(job);
+      if ((prev.status === 'RUNNING' && job && job.status !== 'RUNNING') || (newSent > prev.sent && prev.status === 'RUNNING')) {
+        await loadData();
+      }
+    } catch (_) {}
+  };
+
+  useEffect(() => {
+    loadReconBulkJob();
+  }, []);
+
+  useEffect(() => {
+    if (!reconBulkJob || reconBulkJob.status !== 'RUNNING') return;
+    const t = setInterval(() => {
+      loadReconBulkJob();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [reconBulkJob?.id, reconBulkJob?.status]);
+
+  const handlePauseReconBulkJob = async () => {
+    if (!reconBulkJob?.id) return;
+    setIsControllingReconJob(true);
+    try {
+      const res = await db.pauseBulkJob(reconBulkJob.id);
+      setReconBulkJob(res.job || null);
+      setSuccessMsg('Toplu mutabakat gönderimi durduruldu. İstediğiniz zaman kaldığı yerden devam edebilirsiniz.');
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Durdurulamadı.');
+    } finally {
+      setIsControllingReconJob(false);
+    }
+  };
+
+  const handleResumeReconBulkJob = async () => {
+    if (!reconBulkJob?.id) return;
+    setIsControllingReconJob(true);
+    try {
+      const res = await db.resumeBulkJob(reconBulkJob.id, true);
+      setReconBulkJob(res.job || null);
+      prevReconJobRef.current = { status: res.job?.status || 'RUNNING', sent: Number(res.job?.sent_count) || 0 };
+      setSuccessMsg('Toplu mutabakat gönderimi kaldığı yerden arka planda devam ediyor.');
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Devam ettirilemedi.');
+    } finally {
+      setIsControllingReconJob(false);
+    }
+  };
+
+  const handleClearReconBulkJob = async () => {
+    if (!reconBulkJob?.id) return;
+    setIsControllingReconJob(true);
+    try {
+      await db.clearBulkJob(reconBulkJob.id);
+      setReconBulkJob(null);
+      prevReconJobRef.current = { status: null, sent: 0 };
+    } catch (e: any) {
+      setErrorMsg(e.message || 'Temizlenemedi.');
+    } finally {
+      setIsControllingReconJob(false);
+    }
   };
 
   const loadAutopilotStatus = async () => {
@@ -643,6 +715,7 @@ export const Reconciliation: React.FC = () => {
         return;
       }
       setSuccessMsg(res.message || 'Toplu gönderim başarıyla başlatıldı!');
+      await loadReconBulkJob();
       await loadData();
     } catch (err: any) {
       setErrorMsg(err.message || 'Toplu gönderim sırasında bir hata oluştu.');
@@ -1073,6 +1146,104 @@ export const Reconciliation: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* SUNUCU ARKA PLAN TOPLU MUTABAKAT GÖNDERİM KARTI */}
+      {reconBulkJob && (() => {
+        const total = Number(reconBulkJob.total_count) || 0;
+        const sent = Number(reconBulkJob.sent_count) || 0;
+        const failed = Number(reconBulkJob.failed_count) || 0;
+        const pending = Number(reconBulkJob.pending_count) || 0;
+        const pct = total > 0 ? Math.min(100, Math.round(((sent + failed) / total) * 100)) : 0;
+        const isRunning = reconBulkJob.status === 'RUNNING';
+        const isPaused = reconBulkJob.status === 'PAUSED';
+        const canResume = !isRunning && (isPaused || pending > 0 || failed > 0);
+        return (
+          <div className={`rounded-2xl border px-3.5 py-2.5 shadow-sm flex flex-col gap-2 ${
+            isRunning
+              ? 'bg-emerald-950/35 border-emerald-500/40'
+              : isPaused
+                ? 'bg-amber-950/35 border-amber-500/40'
+                : failed > 0
+                  ? 'bg-rose-950/30 border-rose-500/40'
+                  : 'bg-slate-900 border-slate-700'
+          }`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {isRunning ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" />
+                ) : isPaused ? (
+                  <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                ) : failed > 0 ? (
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
+                    <span>{reconBulkJob.title || 'Arka Plan Toplu Mutabakat Gönderimi'}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                      isRunning ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' :
+                      isPaused ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' :
+                      failed > 0 ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' :
+                      'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                    }`}>
+                      {isRunning ? 'ARKA PLANDA GÖNDERİLİYOR' : isPaused ? 'DURDURULDU' : 'TAMAMLANDI'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-300 mt-0.5">
+                    <strong>{sent}</strong>/{total} gönderildi
+                    {failed > 0 && <span className="text-rose-300"> • <strong>{failed}</strong> hata</span>}
+                    {pending > 0 && <span className="text-amber-300"> • <strong>{pending}</strong> bekliyor</span>}
+                    {reconBulkJob.current_label && <span className="text-slate-400"> • {reconBulkJob.current_label}</span>}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {isRunning && (
+                  <button
+                    type="button"
+                    disabled={isControllingReconJob}
+                    onClick={handlePauseReconBulkJob}
+                    className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold disabled:opacity-50"
+                  >
+                    Durdur
+                  </button>
+                )}
+                {canResume && (
+                  <button
+                    type="button"
+                    disabled={isControllingReconJob}
+                    onClick={handleResumeReconBulkJob}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Kaldığı Yerden Devam Et</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isControllingReconJob}
+                  onClick={handleClearReconBulkJob}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold border border-slate-700 disabled:opacity-50"
+                  title="Kuyruk kartını kapat ve temizle"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="w-full h-1.5 bg-slate-950 rounded-full overflow-hidden">
+              <div className="h-full bg-emerald-500 transition-all duration-300" style={{ width: `${pct}%` }} />
+            </div>
+
+            <div className="text-[10.5px] text-slate-400">
+              Sunucu arka planda gönderiyor — tarayıcıyı kapatsanız veya oturumdan çıksanız da devam eder.
+              {reconBulkJob.last_error && <span className="text-rose-300 ml-2">Son hata: {reconBulkJob.last_error}</span>}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 3. TARİH SEÇİMİ & HIZLI İŞLEMLER ÇUBUĞU */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl px-3.5 py-2.5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">

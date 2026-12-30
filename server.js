@@ -189,6 +189,12 @@ if (!fs.existsSync(usersPath)) {
 const sqlitePath = path.join(dbDir, 'database.sqlite');
 const reconciliationFilesDir = path.join(dbDir, 'reconciliation_files');
 if (!fs.existsSync(reconciliationFilesDir)) { try { fs.mkdirSync(reconciliationFilesDir, { recursive: true }); } catch (_) {} }
+const bulkQuotePdfsDir = path.join(dbDir, 'bulk_quote_pdfs');
+if (!fs.existsSync(bulkQuotePdfsDir)) { try { fs.mkdirSync(bulkQuotePdfsDir, { recursive: true }); } catch (_) {} }
+
+// Arka Plan Toplu Gönderim İşçisi Durumları (Tarayıcı kapansa da devam eder)
+const activeBulkJobWorkers = new Set();
+const pausedBulkJobs = new Set();
 
 let db;
 
@@ -564,6 +570,42 @@ async function createDatabaseBackup() {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );`);
     await db.run('CREATE INDEX IF NOT EXISTS idx_rec_auto_trigger ON reconciliation_automation_logs(trigger_key);');
+
+    // Arka Plan Toplu Gönderim Kuyruğu (Teklif & Mutabakat — Kaldığı Yerden Devam Destekli)
+    await db.run(`CREATE TABLE IF NOT EXISTS bulk_send_jobs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT,
+        status TEXT NOT NULL DEFAULT 'RUNNING',
+        period TEXT,
+        stage TEXT,
+        total_count INTEGER DEFAULT 0,
+        sent_count INTEGER DEFAULT 0,
+        failed_count INTEGER DEFAULT 0,
+        current_label TEXT,
+        last_error TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );`);
+    await db.run(`CREATE TABLE IF NOT EXISTS bulk_send_job_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id TEXT NOT NULL,
+        firm_id TEXT,
+        firm_name TEXT,
+        rec_id TEXT,
+        channel TEXT,
+        phone TEXT,
+        email TEXT,
+        subject TEXT,
+        message TEXT,
+        pdf_path TEXT,
+        file_name TEXT,
+        quote_meta TEXT,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        error_msg TEXT,
+        sent_at DATETIME
+    );`);
+    await db.run('CREATE INDEX IF NOT EXISTS idx_bulk_items_job_status ON bulk_send_job_items(job_id, status);');
 
     // WhatsApp Mesajları ve Müşteri Yanıt Takip Tablosu (Inbox)
     await db.run(`CREATE TABLE IF NOT EXISTS whatsapp_messages (
@@ -6690,6 +6732,457 @@ app.post('/api/reconciliation/bulk-update-contacts', authenticateToken, async (r
 });
 
 // Fiyat Teklifini WhatsApp ve/veya E-Posta ile PDF Ekli Gönder
+// Ortak Teklif Gönderim Fonksiyonu (Hem anlık /api/quotes/send hem arka plan işçisi kullanır)
+async function dispatchQuotePayload({ firmId, firmName, phone, email, channel = 'whatsapp', subject, message, pdfBuffer, fileName }) {
+    const safeFileName = String(fileName || 'Fiyat_Teklifi.pdf').replace(/[^\w.-çğıöşüÇĞİÖŞÜ]/g, '_');
+    const cleanPhone = String(phone || '').trim();
+    const cleanEmail = String(email || '').trim();
+    const sendWa = channel === 'whatsapp' || channel === 'both';
+    const sendMail = channel === 'email' || channel === 'both';
+    const sentChannels = [];
+    const errors = [];
+
+    if (!sendWa && !sendMail) {
+        return { sentChannels, errors: ['En az bir gönderim kanalı (WhatsApp veya E-Posta) seçilmelidir.'] };
+    }
+
+    // 1. WhatsApp Gönderimi
+    if (sendWa) {
+        const formattedPhone = formatPhoneForWhatsApp(cleanPhone);
+        if (!formattedPhone) {
+            errors.push('WhatsApp: Geçerli bir telefon numarası girilmemiş.');
+        } else if (!isWaConnected || !waSocket) {
+            errors.push('WhatsApp: WhatsApp bağlı değil. Lütfen Cari Mutabakat ekranından QR kodu okutun.');
+        } else {
+            try {
+                const jid = `${formattedPhone}@s.whatsapp.net`;
+                const caption = String(message || `Sayın Yetkili, ${firmName || ''} firmasına ait fiyat teklifimiz ekte sunulmuştur.`).trim();
+                await waSocket.sendMessage(jid, {
+                    document: pdfBuffer,
+                    mimetype: 'application/pdf',
+                    fileName: safeFileName,
+                    caption
+                });
+                sentChannels.push('WHATSAPP');
+                await logOutgoingWhatsAppMessage({
+                    firmId: firmId || null,
+                    firmName: firmName || null,
+                    phone: formattedPhone,
+                    messageType: 'QUOTE',
+                    content: caption,
+                    mediaUrl: safeFileName,
+                    mediaName: safeFileName,
+                    system: 'fatura',
+                    metadata: { type: 'QUOTE' }
+                });
+            } catch (waErr) {
+                console.error('[Fiyat Teklifi WhatsApp] Hata:', waErr.message);
+                errors.push(`WhatsApp: ${waErr.message}`);
+            }
+        }
+    }
+
+    // 2. E-Posta Gönderimi
+    if (sendMail) {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!cleanEmail || !emailRegex.test(cleanEmail)) {
+            errors.push('E-Posta: Geçerli bir e-posta adresi girilmemiş.');
+        } else {
+            try {
+                const smtp = await getSmtpSettings();
+                if (!smtp || !smtp.host || !smtp.user) {
+                    throw new Error('SMTP sunucu ayarları yapılandırılmamış. Lütfen Cari Mutabakat > SMTP bölümünden ayarları kaydedin.');
+                }
+                const transporter = createMailTransporter(smtp);
+                if (!transporter) {
+                    throw new Error('SMTP bağlantısı kurulamadı.');
+                }
+                const mailSubject = String(subject || `${firmName || ''} - Fiyat Teklifi`).trim();
+                const mailText = String(message || `Sayın Yetkili,\n\n${firmName || ''} firmasına ait fiyat teklifimiz ekte PDF olarak sunulmuştur.\n\nSaygılarımızla.`).trim();
+                const mailHtml = `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1e293b;line-height:1.6;">${mailText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>')}</div>`;
+
+                await transporter.sendMail({
+                    from: `"OSGB Finans & Teklif" <${(smtp.from_address || smtp.user).trim()}>`,
+                    to: cleanEmail,
+                    subject: mailSubject,
+                    text: mailText,
+                    html: mailHtml,
+                    attachments: [
+                        {
+                            filename: safeFileName,
+                            content: pdfBuffer,
+                            contentType: 'application/pdf'
+                        }
+                    ]
+                });
+                sentChannels.push('EMAIL');
+            } catch (mailErr) {
+                console.error('[Fiyat Teklifi E-Posta] Hata:', mailErr.message);
+                errors.push(`E-Posta: ${mailErr.message}`);
+            }
+        }
+    }
+
+    return { sentChannels, errors };
+}
+
+async function getBulkJobWithCounts(jobId) {
+    if (!db || !jobId) return null;
+    const job = await db.get("SELECT * FROM bulk_send_jobs WHERE id = ?", [jobId]);
+    if (!job) return null;
+    const stats = await db.get(
+        `SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN status = 'SENT' THEN 1 ELSE 0 END) AS sent,
+            SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed,
+            SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending
+         FROM bulk_send_job_items WHERE job_id = ?`,
+        [jobId]
+    );
+    return {
+        ...job,
+        total_count: Number(stats?.total ?? job.total_count) || 0,
+        sent_count: Number(stats?.sent ?? job.sent_count) || 0,
+        failed_count: Number(stats?.failed ?? job.failed_count) || 0,
+        pending_count: Number(stats?.pending ?? 0) || 0
+    };
+}
+
+// Arka Plan Toplu Gönderim İşçisi (Teklif & Mutabakat — Tarayıcı/Oturum bağımsız)
+async function processBulkSendJob(jobId) {
+    if (!db || !jobId || activeBulkJobWorkers.has(jobId)) return;
+    activeBulkJobWorkers.add(jobId);
+    pausedBulkJobs.delete(jobId);
+
+    try {
+        while (true) {
+            if (pausedBulkJobs.has(jobId)) {
+                await db.run(
+                    "UPDATE bulk_send_jobs SET status = 'PAUSED', current_label = '', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    [jobId]
+                );
+                const pausedSnap = await getBulkJobWithCounts(jobId);
+                io.emit('bulk_job_progress', { job: pausedSnap });
+                break;
+            }
+
+            const job = await db.get("SELECT * FROM bulk_send_jobs WHERE id = ?", [jobId]);
+            if (!job || job.status !== 'RUNNING') {
+                break;
+            }
+
+            const item = await db.get(
+                "SELECT * FROM bulk_send_job_items WHERE job_id = ? AND status = 'PENDING' ORDER BY id ASC LIMIT 1",
+                [jobId]
+            );
+
+            if (!item) {
+                const doneStats = await getBulkJobWithCounts(jobId);
+                await db.run(
+                    "UPDATE bulk_send_jobs SET status = 'COMPLETED', sent_count = ?, failed_count = ?, total_count = ?, current_label = '', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    [doneStats.sent_count, doneStats.failed_count, doneStats.total_count, jobId]
+                );
+                if (job.kind === 'QUOTE' && doneStats.failed_count === 0) {
+                    const jobDir = path.join(bulkQuotePdfsDir, jobId);
+                    try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch (_) {}
+                }
+                const finalSnap = await getBulkJobWithCounts(jobId);
+                io.emit('bulk_job_progress', { job: finalSnap });
+                console.log(`[Arka Plan Toplu Gönderim] Tamamlandı (${job.kind} / ${jobId}): ${finalSnap.sent_count} gönderildi, ${finalSnap.failed_count} hata.`);
+                break;
+            }
+
+            const chLabel = item.channel === 'email' ? 'E-Posta' : (item.channel === 'both' ? 'WP + Mail' : 'WhatsApp');
+            await db.run(
+                "UPDATE bulk_send_jobs SET current_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [`${item.firm_name || item.firm_id || ''} (${chLabel})`, jobId]
+            );
+            io.emit('bulk_job_progress', { job: await getBulkJobWithCounts(jobId) });
+
+            let usedWhatsApp = false;
+            try {
+                if (job.kind === 'QUOTE') {
+                    if (!item.pdf_path || !fs.existsSync(item.pdf_path)) {
+                        throw new Error('Teklif PDF dosyası sunucuda bulunamadı.');
+                    }
+                    const pdfBuffer = fs.readFileSync(item.pdf_path);
+                    const result = await dispatchQuotePayload({
+                        firmId: item.firm_id,
+                        firmName: item.firm_name,
+                        phone: item.phone,
+                        email: item.email,
+                        channel: item.channel || 'whatsapp',
+                        subject: item.subject,
+                        message: item.message,
+                        pdfBuffer,
+                        fileName: item.file_name || 'Fiyat_Teklifi.pdf'
+                    });
+                    if (result.sentChannels.length === 0) {
+                        throw new Error(result.errors.join(' | ') || 'Teklif gönderilemedi.');
+                    }
+                    usedWhatsApp = result.sentChannels.includes('WHATSAPP');
+
+                    // Firma teklif durumunu ve teklif tutarlarını SQLite'ta kalıcı olarak güncelle
+                    if (item.firm_id) {
+                        const firmRow = await db.get("SELECT data FROM firms WHERE id = ?", [item.firm_id]);
+                        if (firmRow?.data) {
+                            try {
+                                const fData = JSON.parse(firmRow.data);
+                                const qMeta = item.quote_meta ? JSON.parse(item.quote_meta) : {};
+                                fData.quoteStatus = fData.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA';
+                                if (qMeta.newBasePersonLimit !== undefined) fData.proposedBasePersonLimit = qMeta.newBasePersonLimit;
+                                if (qMeta.newBaseFee !== undefined) fData.proposedBaseFee = qMeta.newBaseFee;
+                                if (qMeta.newExtraPersonFee !== undefined) fData.proposedExtraPersonFee = qMeta.newExtraPersonFee;
+                                await db.run("UPDATE firms SET data = ? WHERE id = ?", [JSON.stringify(fData), item.firm_id]);
+                            } catch (_) {}
+                        }
+                    }
+
+                    await db.run(
+                        "UPDATE bulk_send_job_items SET status = 'SENT', error_msg = NULL, sent_at = ? WHERE id = ?",
+                        [new Date().toISOString(), item.id]
+                    );
+                    try { fs.unlinkSync(item.pdf_path); } catch (_) {}
+                    io.emit('db_updated');
+                } else if (job.kind === 'RECONCILIATION') {
+                    const rec = await db.get("SELECT * FROM reconciliations WHERE id = ?", [item.rec_id]);
+                    if (!rec) throw new Error('Mutabakat kaydı bulunamadı.');
+                    const result = await dispatchReconciliationItem(rec, null, job.stage || 'INITIAL');
+                    usedWhatsApp = result.sentChannels === 'WHATSAPP' || result.sentChannels === 'BOTH';
+                    await db.run(
+                        "UPDATE bulk_send_job_items SET status = 'SENT', error_msg = NULL, sent_at = ? WHERE id = ?",
+                        [new Date().toISOString(), item.id]
+                    );
+                    const snap = await getBulkJobWithCounts(jobId);
+                    io.emit('reconciliation_progress', {
+                        current: snap.sent_count,
+                        total: snap.total_count,
+                        firmName: item.firm_name || '',
+                        channel: result.sentChannels,
+                        status: 'SUCCESS'
+                    });
+                    io.emit('db_updated');
+                }
+            } catch (itemErr) {
+                console.error(`[Arka Plan Toplu Gönderim] Hata (${job.kind} / ${item.firm_name}):`, itemErr.message);
+                await db.run(
+                    "UPDATE bulk_send_job_items SET status = 'FAILED', error_msg = ? WHERE id = ?",
+                    [String(itemErr.message || 'Gönderim hatası'), item.id]
+                );
+                await db.run(
+                    "UPDATE bulk_send_jobs SET last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    [`${item.firm_name || ''}: ${itemErr.message}`, jobId]
+                );
+            }
+
+            const counts = await getBulkJobWithCounts(jobId);
+            await db.run(
+                "UPDATE bulk_send_jobs SET sent_count = ?, failed_count = ?, total_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                [counts.sent_count, counts.failed_count, counts.total_count, jobId]
+            );
+            io.emit('bulk_job_progress', { job: counts });
+
+            const delayMs = usedWhatsApp ? (Math.floor(Math.random() * 1000) + 2500) : 500;
+            await new Promise(r => setTimeout(r, delayMs));
+        }
+    } catch (workerErr) {
+        console.error(`[Arka Plan Toplu Gönderim] İşçi hatası (${jobId}):`, workerErr.message);
+    } finally {
+        activeBulkJobWorkers.delete(jobId);
+    }
+}
+
+// Ortak Arka Plan Toplu Gönderim Kuyruk API'leri
+app.get('/api/bulk-jobs/latest', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.json({ job: null });
+        const kind = String(req.query.kind || '').toUpperCase();
+        if (!['QUOTE', 'RECONCILIATION'].includes(kind)) {
+            return res.status(400).json({ error: 'Geçersiz kuyruk tipi.' });
+        }
+        const row = await db.get(
+            "SELECT id FROM bulk_send_jobs WHERE kind = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [kind]
+        );
+        if (!row) return res.json({ job: null });
+        res.json({ job: await getBulkJobWithCounts(row.id) });
+    } catch (e) {
+        res.status(500).json({ error: 'Kuyruk durumu alınamadı: ' + e.message });
+    }
+});
+
+app.post('/api/bulk-jobs/:id/pause', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { id } = req.params;
+        pausedBulkJobs.add(id);
+        await db.run(
+            "UPDATE bulk_send_jobs SET status = 'PAUSED', current_label = '', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('RUNNING', 'PREPARING')",
+            [id]
+        );
+        const job = await getBulkJobWithCounts(id);
+        if (!job) return res.status(404).json({ error: 'Kuyruk bulunamadı.' });
+        io.emit('bulk_job_progress', { job });
+        res.json({ success: true, job });
+    } catch (e) {
+        res.status(500).json({ error: 'Kuyruk durdurulamadı: ' + e.message });
+    }
+});
+
+app.post('/api/bulk-jobs/:id/resume', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { id } = req.params;
+        const retryFailed = req.body?.retryFailed !== false;
+        const existing = await db.get("SELECT * FROM bulk_send_jobs WHERE id = ?", [id]);
+        if (!existing) return res.status(404).json({ error: 'Kuyruk bulunamadı.' });
+
+        if (retryFailed) {
+            // Sadece FAILED kayıtları tekrar PENDING yapılır; SENT kayıtlar asla tekrar gönderilmez!
+            await db.run(
+                "UPDATE bulk_send_job_items SET status = 'PENDING', error_msg = NULL WHERE job_id = ? AND status = 'FAILED'",
+                [id]
+            );
+        }
+        const pendingRow = await db.get(
+            "SELECT COUNT(*) AS cnt FROM bulk_send_job_items WHERE job_id = ? AND status = 'PENDING'",
+            [id]
+        );
+        if (!pendingRow || Number(pendingRow.cnt) === 0) {
+            return res.status(400).json({ error: 'Devam edilecek bekleyen veya hatalı kayıt kalmadı.' });
+        }
+
+        pausedBulkJobs.delete(id);
+        await db.run(
+            "UPDATE bulk_send_jobs SET status = 'RUNNING', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [id]
+        );
+        const job = await getBulkJobWithCounts(id);
+        processBulkSendJob(id).catch(err => console.error('[Bulk Resume Hata]:', err.message));
+        io.emit('bulk_job_progress', { job });
+        res.json({ success: true, job });
+    } catch (e) {
+        res.status(500).json({ error: 'Kuyruk devam ettirilemedi: ' + e.message });
+    }
+});
+
+app.post('/api/bulk-jobs/:id/clear', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { id } = req.params;
+        pausedBulkJobs.add(id);
+        await db.run("DELETE FROM bulk_send_job_items WHERE job_id = ?", [id]);
+        await db.run("DELETE FROM bulk_send_jobs WHERE id = ?", [id]);
+        const jobDir = path.join(bulkQuotePdfsDir, id);
+        try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch (_) {}
+        io.emit('bulk_job_progress', { job: null, clearedId: id });
+        res.json({ success: true });
+    } catch (e) {
+        res.status(500).json({ error: 'Kuyruk temizlenemedi: ' + e.message });
+    }
+});
+
+// Teklif Toplu Gönderim Kuyruğu (Tarayıcı kapansa da sunucu arka planda gönderir)
+app.post('/api/quotes/bulk-queue/create', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const jobId = `qt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const title = String(req.body?.title || 'Toplu Fiyat Teklifi Gönderimi').trim();
+        const totalCount = Math.max(0, parseInt(req.body?.totalCount, 10) || 0);
+        const jobDir = path.join(bulkQuotePdfsDir, jobId);
+        fs.mkdirSync(jobDir, { recursive: true });
+
+        await db.run(
+            "INSERT INTO bulk_send_jobs (id, kind, title, status, total_count, sent_count, failed_count, current_label) VALUES (?, 'QUOTE', ?, 'PREPARING', ?, 0, 0, 'PDFler sunucuya aktarılıyor...')",
+            [jobId, title, totalCount]
+        );
+        res.json({ success: true, jobId });
+    } catch (e) {
+        res.status(500).json({ error: 'Teklif kuyruğu oluşturulamadı: ' + e.message });
+    }
+});
+
+app.post('/api/quotes/bulk-queue/:jobId/append', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { jobId } = req.params;
+        const job = await db.get("SELECT * FROM bulk_send_jobs WHERE id = ? AND kind = 'QUOTE'", [jobId]);
+        if (!job) return res.status(404).json({ error: 'Teklif kuyruğu bulunamadı.' });
+        const items = Array.isArray(req.body?.items) ? req.body.items : [];
+        if (items.length === 0) return res.status(400).json({ error: 'Eklenecek teklif yok.' });
+
+        const jobDir = path.join(bulkQuotePdfsDir, jobId);
+        if (!fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
+
+        let added = 0;
+        for (const it of items) {
+            const cleanBase64 = String(it.pdfBase64 || '').includes(',')
+                ? String(it.pdfBase64).split(',')[1]
+                : String(it.pdfBase64 || '');
+            const pdfBuffer = Buffer.from(cleanBase64, 'base64');
+            if (!pdfBuffer || pdfBuffer.length < 100) continue;
+
+            const safeName = String(it.fileName || 'Fiyat_Teklifi.pdf').replace(/[^\w.-çğıöşüÇĞİÖŞÜ]/g, '_');
+            const diskFile = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}_${safeName}`;
+            const pdfPath = path.join(jobDir, diskFile);
+            fs.writeFileSync(pdfPath, pdfBuffer);
+
+            await db.run(
+                `INSERT INTO bulk_send_job_items
+                 (job_id, firm_id, firm_name, channel, phone, email, subject, message, pdf_path, file_name, quote_meta, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+                [
+                    jobId,
+                    it.firmId || null,
+                    String(it.firmName || ''),
+                    it.channel || 'whatsapp',
+                    String(it.phone || '').trim(),
+                    String(it.email || '').trim(),
+                    String(it.subject || ''),
+                    String(it.message || ''),
+                    pdfPath,
+                    safeName,
+                    JSON.stringify(it.quoteMeta || {})
+                ]
+            );
+            added++;
+        }
+
+        const updatedJob = await getBulkJobWithCounts(jobId);
+        await db.run(
+            "UPDATE bulk_send_jobs SET total_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [updatedJob.total_count, jobId]
+        );
+        res.json({ success: true, added, job: updatedJob });
+    } catch (e) {
+        res.status(500).json({ error: 'Teklif kuyruğuna ekleme hatası: ' + e.message });
+    }
+});
+
+app.post('/api/quotes/bulk-queue/:jobId/start', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { jobId } = req.params;
+        const counts = await getBulkJobWithCounts(jobId);
+        if (!counts) return res.status(404).json({ error: 'Teklif kuyruğu bulunamadı.' });
+        if (counts.pending_count === 0) {
+            return res.status(400).json({ error: 'Gönderilecek teklif bulunamadı.' });
+        }
+
+        pausedBulkJobs.delete(jobId);
+        await db.run(
+            "UPDATE bulk_send_jobs SET status = 'RUNNING', total_count = ?, current_label = 'Başlatılıyor...', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            [counts.total_count, jobId]
+        );
+        const job = await getBulkJobWithCounts(jobId);
+        processBulkSendJob(jobId).catch(err => console.error('[Quote Bulk Start Hata]:', err.message));
+        io.emit('bulk_job_progress', { job });
+        res.json({ success: true, job, message: `${job.total_count} teklif arka plan kuyruğuna alındı.` });
+    } catch (e) {
+        res.status(500).json({ error: 'Teklif kuyruğu başlatılamadı: ' + e.message });
+    }
+});
+
 app.post('/api/quotes/send', authenticateToken, async (req, res) => {
     try {
         const { firmId, firmName, phone, email, channel = 'whatsapp', subject, message, pdfBase64, fileName, saveContactToFirm } = req.body;
@@ -6703,12 +7196,6 @@ app.post('/api/quotes/send', authenticateToken, async (req, res) => {
 
         if (!pdfBuffer || pdfBuffer.length < 100) {
             return res.status(400).json({ error: 'Geçersiz PDF verisi.' });
-        }
-
-        const sendWa = channel === 'whatsapp' || channel === 'both';
-        const sendMail = channel === 'email' || channel === 'both';
-        if (!sendWa && !sendMail) {
-            return res.status(400).json({ error: 'En az bir gönderim kanalı (WhatsApp veya E-Posta) seçilmelidir.' });
         }
 
         const cleanPhone = String(phone || '').trim();
@@ -6732,85 +7219,9 @@ app.post('/api/quotes/send', authenticateToken, async (req, res) => {
             }
         }
 
-        const sentChannels = [];
-        const errors = [];
-
-        // 1. WhatsApp Gönderimi
-        if (sendWa) {
-            const formattedPhone = formatPhoneForWhatsApp(cleanPhone);
-            if (!formattedPhone) {
-                errors.push('WhatsApp: Geçerli bir telefon numarası girilmemiş.');
-            } else if (!isWaConnected || !waSocket) {
-                errors.push('WhatsApp: WhatsApp bağlı değil. Lütfen Cari Mutabakat ekranından QR kodu okutun.');
-            } else {
-                try {
-                    const jid = `${formattedPhone}@s.whatsapp.net`;
-                    const caption = String(message || `Sayın Yetkili, ${firmName || ''} firmasına ait fiyat teklifimiz ekte sunulmuştur.`).trim();
-                    await waSocket.sendMessage(jid, {
-                        document: pdfBuffer,
-                        mimetype: 'application/pdf',
-                        fileName: safeFileName,
-                        caption
-                    });
-                    sentChannels.push('WHATSAPP');
-                    await logOutgoingWhatsAppMessage({
-                        firmId: firmId || null,
-                        firmName: firmName || null,
-                        phone: formattedPhone,
-                        messageType: 'QUOTE',
-                        content: caption,
-                        mediaUrl: safeFileName,
-                        mediaName: safeFileName,
-                        system: 'fatura',
-                        metadata: { type: 'QUOTE' }
-                    });
-                } catch (waErr) {
-                    console.error('[Fiyat Teklifi WhatsApp] Hata:', waErr.message);
-                    errors.push(`WhatsApp: ${waErr.message}`);
-                }
-            }
-        }
-
-        // 2. E-Posta Gönderimi
-        if (sendMail) {
-            const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-            if (!cleanEmail || !emailRegex.test(cleanEmail)) {
-                errors.push('E-Posta: Geçerli bir e-posta adresi girilmemiş.');
-            } else {
-                try {
-                    const smtp = await getSmtpSettings();
-                    if (!smtp || !smtp.host || !smtp.user) {
-                        throw new Error('SMTP sunucu ayarları yapılandırılmamış. Lütfen Cari Mutabakat > SMTP bölümünden ayarları kaydedin.');
-                    }
-                    const transporter = createMailTransporter(smtp);
-                    if (!transporter) {
-                        throw new Error('SMTP bağlantısı kurulamadı.');
-                    }
-                    const mailSubject = String(subject || `${firmName || ''} - Fiyat Teklifi`).trim();
-                    const mailText = String(message || `Sayın Yetkili,\n\n${firmName || ''} firmasına ait fiyat teklifimiz ekte PDF olarak sunulmuştur.\n\nSaygılarımızla.`).trim();
-                    const mailHtml = `<div style="font-family:Arial,sans-serif;font-size:14px;color:#1e293b;line-height:1.6;">${mailText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>')}</div>`;
-
-                    await transporter.sendMail({
-                        from: `"OSGB Finans & Teklif" <${(smtp.from_address || smtp.user).trim()}>`,
-                        to: cleanEmail,
-                        subject: mailSubject,
-                        text: mailText,
-                        html: mailHtml,
-                        attachments: [
-                            {
-                                filename: safeFileName,
-                                content: pdfBuffer,
-                                contentType: 'application/pdf'
-                            }
-                        ]
-                    });
-                    sentChannels.push('EMAIL');
-                } catch (mailErr) {
-                    console.error('[Fiyat Teklifi E-Posta] Hata:', mailErr.message);
-                    errors.push(`E-Posta: ${mailErr.message}`);
-                }
-            }
-        }
+        const { sentChannels, errors } = await dispatchQuotePayload({
+            firmId, firmName, phone: cleanPhone, email: cleanEmail, channel, subject, message, pdfBuffer, fileName: safeFileName
+        });
 
         if (sentChannels.length === 0) {
             return res.status(400).json({ error: errors.join(' | ') || 'Teklif gönderilemedi.', errors });
@@ -6964,8 +7375,8 @@ app.post('/api/reconciliation/send-single', authenticateToken, requireAdmin, asy
     }
 });
 
-// Toplu Çoklu Kanal Gönderimi (WhatsApp + E-Posta)
-app.post('/api/reconciliation/send-batch', authenticateToken, requireAdmin, async (req, res) => {
+// Toplu Çoklu Kanal Gönderimi (Kalıcı Arka Plan Kuyruğu — Tarayıcı kapansa da devam eder)
+app.post('/api/reconciliation/send-batch', authenticateToken, async (req, res) => {
     try {
         const { period, firmIds, stage = 'INITIAL', force = false } = req.body;
 
@@ -6991,7 +7402,6 @@ app.post('/api/reconciliation/send-batch', authenticateToken, requireAdmin, asyn
 
         const recs = await db.all(query, params);
 
-        // Gönderilebilir olanlar: Borcu bulunan (balance > 0.01) ve Telefon veya E-posta adresinden en az biri olanlar
         const eligibleRecs = [];
         for (const r of recs) {
             if ((Number(r.balance) || 0) <= 0.01) continue;
@@ -6999,7 +7409,13 @@ app.post('/api/reconciliation/send-batch', authenticateToken, requireAdmin, asyn
             const hasPhone = Boolean(formatPhoneForWhatsApp(r.phone || firm?.phone));
             const hasEmail = Boolean((r.email || firm?.email || '').trim().includes('@'));
             if (hasPhone || hasEmail) {
-                eligibleRecs.push({ ...r, _hasPhone: hasPhone, _hasEmail: hasEmail });
+                eligibleRecs.push({
+                    ...r,
+                    _firmName: firm?.name || r.firm_name || r.firm_id,
+                    _channel: hasPhone && hasEmail ? 'both' : (hasPhone ? 'whatsapp' : 'email'),
+                    _phone: r.phone || firm?.phone || '',
+                    _email: r.email || firm?.email || ''
+                });
             }
         }
 
@@ -7007,43 +7423,31 @@ app.post('/api/reconciliation/send-batch', authenticateToken, requireAdmin, asyn
             return res.status(400).json({ error: 'Gönderilecek borçlu ve geçerli iletişim bilgisi (Telefon veya E-posta) bulunan firma bulunamadı.' });
         }
 
-        // Arka planda kuyruk başlat
-        (async () => {
-            console.log(`[Toplu Mutabakat] ${eligibleRecs.length} firmaya çoklu kanal gönderimi başlatıldı.`);
-            let sentCount = 0;
+        const jobId = `rc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const stageLabel = stage === 'REMINDER_1' ? '1. Hatırlatma' : (stage === 'REMINDER_2' ? '2. Hatırlatma' : (stage === 'FINAL_NOTICE' ? 'Son Uyarı' : 'İlk Gönderim'));
+        await db.run(
+            "INSERT INTO bulk_send_jobs (id, kind, title, status, period, stage, total_count, sent_count, failed_count, current_label) VALUES (?, 'RECONCILIATION', ?, 'RUNNING', ?, ?, ?, 0, 0, 'Başlatılıyor...')",
+            [jobId, `Toplu Mutabakat (${period} • ${stageLabel})`, period, stage, eligibleRecs.length]
+        );
 
-            for (const rec of eligibleRecs) {
-                try {
-                    const firm = await getFirmById(rec.firm_id);
-                    if (!firm) continue;
+        for (const rec of eligibleRecs) {
+            await db.run(
+                `INSERT INTO bulk_send_job_items
+                 (job_id, firm_id, firm_name, rec_id, channel, phone, email, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+                [jobId, rec.firm_id, rec._firmName, String(rec.id), rec._channel, rec._phone, rec._email]
+            );
+        }
 
-                    const result = await dispatchReconciliationItem(rec, req, stage);
-                    sentCount++;
-
-                    io.emit('reconciliation_progress', {
-                        current: sentCount,
-                        total: eligibleRecs.length,
-                        firmName: firm.name,
-                        channel: result.sentChannels,
-                        status: 'SUCCESS'
-                    });
-
-                    // Anti-Spam / Rate-limiting Gecikmesi: Eğer WhatsApp gönderildiyse 3-5 sn bekle, sadece email ise 1 sn bekle
-                    const isWa = result.sentChannels === 'WHATSAPP' || result.sentChannels === 'BOTH';
-                    const delayMs = isWa ? (Math.floor(Math.random() * 2000) + 3000) : 1000;
-                    await new Promise(r => setTimeout(r, delayMs));
-
-                } catch (sendErr) {
-                    console.error(`[Toplu Mutabakat] Firma ${rec.firm_id} gönderilemedi:`, sendErr.message);
-                }
-            }
-            console.log(`[Toplu Mutabakat] Tamamlandı. ${sentCount} firmaya gönderim yapıldı.`);
-        })().catch(err => console.error('[Toplu Mutabakat] Arka plan hatası:', err));
+        const job = await getBulkJobWithCounts(jobId);
+        processBulkSendJob(jobId).catch(err => console.error('[Toplu Mutabakat] Arka plan hatası:', err));
 
         res.json({
             success: true,
             total: eligibleRecs.length,
-            message: `${eligibleRecs.length} firmaya çoklu kanal (WhatsApp / E-Posta) mutabakat gönderimi başlatıldı.`
+            jobId,
+            job,
+            message: `${eligibleRecs.length} firmaya arka plan mutabakat gönderimi başlatıldı. Tarayıcıyı kapatsanız da gönderim devam eder.`
         });
     } catch (e) {
         console.error('Toplu gönderim başlatma hatası:', e);
@@ -8434,8 +8838,19 @@ server.listen(PORT, '0.0.0.0', () => {
     setInterval(() => {
         runReconciliationAutopilot().catch(err => console.error('[Otopilot Periyodik Hata]:', err.message));
     }, 15 * 60 * 1000);
-    // Sunucu başladıktan 10 saniye sonra ilk otopilot kontrolünü yap
-    setTimeout(() => {
+    // Sunucu başladıktan 10 saniye sonra otopilot kontrolü ve yarım kalan arka plan toplu gönderim kuyruklarını kaldığı yerden sürdür
+    setTimeout(async () => {
         runReconciliationAutopilot().catch(err => console.error('[Otopilot Başlangıç Kontrolü Hatası]:', err.message));
+        if (db) {
+            try {
+                const runningJobs = await db.all("SELECT id FROM bulk_send_jobs WHERE status = 'RUNNING'");
+                for (const r of (runningJobs || [])) {
+                    console.log(`[Arka Plan Toplu Gönderim] Sunucu yeniden başladı, kaldığı yerden devam ediliyor: ${r.id}`);
+                    processBulkSendJob(r.id).catch(err => console.error('[Bulk Auto-Resume Hata]:', err.message));
+                }
+            } catch (e) {
+                console.error('[Bulk Auto-Resume Sorgu Hatası]:', e.message);
+            }
+        }
     }, 10000);
 });

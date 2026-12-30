@@ -192,6 +192,80 @@ const Quotes = () => {
   } | null>(null);
   const bulkCancelRef = useRef(false);
 
+  // Sunucu Arka Plan Toplu Gönderim Kuyruğu (Tarayıcı kapansa da devam eder)
+  const [serverBulkJob, setServerBulkJob] = useState<any | null>(null);
+  const [isControllingJob, setIsControllingJob] = useState(false);
+  const prevJobStatusRef = useRef<string | null>(null);
+
+  const loadServerBulkJob = async () => {
+    try {
+      const res = await db.getLatestBulkJob('QUOTE');
+      const job = res?.job || null;
+      const prevStatus = prevJobStatusRef.current;
+      prevJobStatusRef.current = job?.status || null;
+      setServerBulkJob(job);
+      if (prevStatus === 'RUNNING' && job && job.status !== 'RUNNING') {
+        await db.initData();
+        loadData();
+      }
+    } catch (_) {}
+  };
+
+  useEffect(() => {
+    loadServerBulkJob();
+  }, []);
+
+  useEffect(() => {
+    if (!serverBulkJob || (serverBulkJob.status !== 'RUNNING' && serverBulkJob.status !== 'PREPARING')) return;
+    const t = setInterval(() => {
+      loadServerBulkJob();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [serverBulkJob?.id, serverBulkJob?.status]);
+
+  const handlePauseServerBulkJob = async () => {
+    if (!serverBulkJob?.id) return;
+    setIsControllingJob(true);
+    try {
+      const res = await db.pauseBulkJob(serverBulkJob.id);
+      setServerBulkJob(res.job || null);
+      showToast('info', 'Toplu teklif gönderimi durduruldu. İstediğiniz zaman kaldığı yerden devam edebilirsiniz.');
+    } catch (err: any) {
+      showToast('error', err.message || 'Durdurulamadı.');
+    } finally {
+      setIsControllingJob(false);
+    }
+  };
+
+  const handleResumeServerBulkJob = async () => {
+    if (!serverBulkJob?.id) return;
+    setIsControllingJob(true);
+    try {
+      const res = await db.resumeBulkJob(serverBulkJob.id, true);
+      setServerBulkJob(res.job || null);
+      prevJobStatusRef.current = res.job?.status || 'RUNNING';
+      showToast('success', 'Toplu teklif gönderimi kaldığı yerden arka planda devam ediyor.');
+    } catch (err: any) {
+      showToast('error', err.message || 'Devam ettirilemedi.');
+    } finally {
+      setIsControllingJob(false);
+    }
+  };
+
+  const handleClearServerBulkJob = async () => {
+    if (!serverBulkJob?.id) return;
+    setIsControllingJob(true);
+    try {
+      await db.clearBulkJob(serverBulkJob.id);
+      setServerBulkJob(null);
+      prevJobStatusRef.current = null;
+    } catch (err: any) {
+      showToast('error', err.message || 'Temizlenemedi.');
+    } finally {
+      setIsControllingJob(false);
+    }
+  };
+
   // Sayfa içi bildirim (toast)
   const [toast, setToast] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
   const showToast = (type: 'success' | 'error' | 'info', text: string) => {
@@ -784,7 +858,7 @@ const Quotes = () => {
     }
   };
 
-  // Toplu Gönderim (Öncelik: WhatsApp -> E-posta; iletişim yoksa atla)
+  // Toplu Gönderim — Sunucu Arka Plan Kuyruğu (Tarayıcı kapansa / oturum kapansa da devam eder)
   const handleBulkSendQuotes = async () => {
     const targets = getTargetFirms();
     if (targets.length === 0) {
@@ -802,30 +876,32 @@ const Quotes = () => {
       else skipCount++;
     });
 
-    if (wpCount === 0 && mailCount === 0) {
+    const totalEligible = wpCount + mailCount;
+    if (totalEligible === 0) {
       showToast('error', 'Hedef firmaların hiçbirinde geçerli telefon veya e-posta kaydı yok.');
       return;
     }
 
     const ok = window.confirm(
-      `Toplu Fiyat Teklifi Gönderimi (${targets.length} firma):\n\n` +
+      `Arka Plan Toplu Fiyat Teklifi Gönderimi (${targets.length} firma):\n\n` +
       `• WhatsApp (öncelikli): ${wpCount} firma\n` +
       `• E-posta: ${mailCount} firma\n` +
       `• İletişim bilgisi yok (atlanacak): ${skipCount} firma\n\n` +
-      `Gönderim başlatılsın mı?`
+      `PDFler hazırlanıp sunucuya aktarılacak; sonrasında tarayıcıyı veya oturumu kapatsanız bile gönderim arka planda devam edecektir.\n\nBaşlatılsın mı?`
     );
     if (!ok) return;
 
     bulkCancelRef.current = false;
-    setBulkProgress({ mode: 'send', current: 0, total: wpCount + mailCount, label: 'Başlatılıyor...' });
-
-    let sentWp = 0;
-    let sentMail = 0;
-    let errorCount = 0;
-    let processed = 0;
-    const errorNames: string[] = [];
+    setBulkProgress({ mode: 'send', current: 0, total: totalEligible, label: 'Kuyruk oluşturuluyor...' });
 
     try {
+      const created = await db.createQuoteBulkQueue(`${quoteYear} Yılı Toplu Fiyat Teklifi (${totalEligible} firma)`, totalEligible);
+      const jobId = created.jobId;
+      let chunk: any[] = [];
+      let processed = 0;
+      let queued = 0;
+      let prepErrors = 0;
+
       for (const firm of targets) {
         if (bulkCancelRef.current) break;
         const ch = resolveFirmSendChannel(firm);
@@ -835,8 +911,8 @@ const Quotes = () => {
         setBulkProgress({
           mode: 'send',
           current: processed,
-          total: wpCount + mailCount,
-          label: `${firm.name} (${ch === 'whatsapp' ? 'WhatsApp' : 'E-posta'})`,
+          total: totalEligible,
+          label: `PDF hazırlanıyor: ${firm.name}`,
         });
 
         try {
@@ -845,50 +921,58 @@ const Quotes = () => {
           const subject = `${quoteYear} Yılı OSGB Fiyat Teklifi - ${firm.name}`;
           const message = buildDefaultQuoteMessage(firm, quote);
 
-          await db.sendQuote({
+          chunk.push({
             firmId: firm.id,
             firmName: firm.name,
-            phone: ch === 'whatsapp' ? String(firm.phone || '').trim() : undefined,
-            email: ch === 'email' ? String(firm.email || '').trim() : undefined,
+            phone: ch === 'whatsapp' ? String(firm.phone || '').trim() : '',
+            email: ch === 'email' ? String(firm.email || '').trim() : '',
             channel: ch,
             subject,
             message,
             pdfBase64,
             fileName,
-            saveContactToFirm: false,
+            quoteMeta: {
+              newBasePersonLimit: quote.newBasePersonLimit,
+              newBaseFee: quote.newBaseFee,
+              newExtraPersonFee: quote.newExtraPersonFee,
+            },
           });
 
-          const updatedFirm: Firm = {
-            ...firm,
-            quoteStatus: firm.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA',
-            proposedBasePersonLimit: quote.newBasePersonLimit,
-            proposedBaseFee: quote.newBaseFee,
-            proposedExtraPersonFee: quote.newExtraPersonFee,
-          };
-          const saved = await db.updateFirm(updatedFirm);
-          patchSingleFirmInState(saved, false, true);
-
-          if (ch === 'whatsapp') {
-            sentWp++;
-            // WhatsApp oturum kararlılığı için kısa bekleme
-            await new Promise(r => setTimeout(r, 1200));
-          } else {
-            sentMail++;
+          if (chunk.length >= 10) {
+            const appRes = await db.appendQuoteBulkQueue(jobId, chunk);
+            queued += appRes.added || chunk.length;
+            chunk = [];
           }
         } catch (err) {
-          console.error(`Toplu gönderim hatası (${firm.name}):`, err);
-          errorCount++;
-          if (errorNames.length < 5) errorNames.push(firm.name);
+          console.error(`PDF hazırlık hatası (${firm.name}):`, err);
+          prepErrors++;
         }
       }
 
-      const summary =
-        `Toplu gönderim bitti: ${sentWp} WhatsApp, ${sentMail} E-posta gönderildi` +
-        `${skipCount ? `, ${skipCount} atlandı` : ''}` +
-        `${errorCount ? `, ${errorCount} hata (${errorNames.join(', ')})` : ''}.`;
-      showToast(errorCount > 0 ? 'info' : 'success', summary);
+      if (chunk.length > 0 && !bulkCancelRef.current) {
+        const appRes = await db.appendQuoteBulkQueue(jobId, chunk);
+        queued += appRes.added || chunk.length;
+        chunk = [];
+      }
+
+      if (bulkCancelRef.current || queued === 0) {
+        await db.clearBulkJob(jobId).catch(() => {});
+        showToast('info', bulkCancelRef.current ? 'Kuyruk hazırlığı iptal edildi.' : 'Hiçbir teklif kuyruğa eklenemedi.');
+        return;
+      }
+
+      const startRes = await db.startQuoteBulkQueue(jobId);
+      setServerBulkJob(startRes.job || null);
+      prevJobStatusRef.current = startRes.job?.status || 'RUNNING';
+      showToast(
+        prepErrors > 0 ? 'info' : 'success',
+        `${queued} teklif sunucu arka plan kuyruğuna alındı. Tarayıcıyı kapatsanız bile gönderim devam eder.${prepErrors ? ` (${prepErrors} PDF hazırlanamadı)` : ''}`
+      );
+    } catch (err: any) {
+      showToast('error', err.message || 'Toplu gönderim kuyruğu başlatılamadı.');
     } finally {
       setBulkProgress(null);
+      bulkCancelRef.current = false;
     }
   };
 
@@ -1148,6 +1232,104 @@ const Quotes = () => {
           </button>
         </div>
       </div>
+
+      {/* SUNUCU ARKA PLAN TOPLU GÖNDERİM KARTI */}
+      {serverBulkJob && (() => {
+        const total = Number(serverBulkJob.total_count) || 0;
+        const sent = Number(serverBulkJob.sent_count) || 0;
+        const failed = Number(serverBulkJob.failed_count) || 0;
+        const pending = Number(serverBulkJob.pending_count) || 0;
+        const pct = total > 0 ? Math.min(100, Math.round(((sent + failed) / total) * 100)) : 0;
+        const isRunning = serverBulkJob.status === 'RUNNING' || serverBulkJob.status === 'PREPARING';
+        const isPaused = serverBulkJob.status === 'PAUSED';
+        const canResume = !isRunning && (isPaused || pending > 0 || failed > 0);
+        return (
+          <div className={`rounded-xl border px-4 py-3 shadow-lg flex flex-col gap-2.5 ${
+            isRunning
+              ? 'bg-emerald-950/40 border-emerald-500/40'
+              : isPaused
+                ? 'bg-amber-950/35 border-amber-500/40'
+                : failed > 0
+                  ? 'bg-rose-950/30 border-rose-500/40'
+                  : 'bg-slate-800/80 border-slate-700'
+          }`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {isRunning ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" />
+                ) : isPaused ? (
+                  <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                ) : failed > 0 ? (
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                ) : (
+                  <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
+                    <span>{serverBulkJob.title || 'Arka Plan Toplu Teklif Gönderimi'}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                      isRunning ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' :
+                      isPaused ? 'bg-amber-500/20 text-amber-300 border-amber-500/40' :
+                      failed > 0 ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' :
+                      'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                    }`}>
+                      {isRunning ? 'ARKA PLANDA GÖNDERİLİYOR' : isPaused ? 'DURDURULDU' : 'TAMAMLANDI'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-300 mt-0.5">
+                    <strong>{sent}</strong>/{total} gönderildi
+                    {failed > 0 && <span className="text-rose-300"> • <strong>{failed}</strong> hata</span>}
+                    {pending > 0 && <span className="text-amber-300"> • <strong>{pending}</strong> bekliyor</span>}
+                    {serverBulkJob.current_label && <span className="text-slate-400"> • {serverBulkJob.current_label}</span>}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {isRunning && (
+                  <button
+                    type="button"
+                    disabled={isControllingJob}
+                    onClick={handlePauseServerBulkJob}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold disabled:opacity-50"
+                  >
+                    Durdur
+                  </button>
+                )}
+                {canResume && (
+                  <button
+                    type="button"
+                    disabled={isControllingJob}
+                    onClick={handleResumeServerBulkJob}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Kaldığı Yerden Devam Et</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isControllingJob}
+                  onClick={handleClearServerBulkJob}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold border border-slate-700 disabled:opacity-50"
+                  title="Kuyruk kartını kapat ve temizle"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+              <div className="h-full bg-emerald-500 transition-all duration-300" style={{ width: `${pct}%` }} />
+            </div>
+
+            <div className="text-[10.5px] text-slate-400">
+              Sunucu arka planda gönderiyor — tarayıcıyı kapatsanız veya oturumdan çıksanız da devam eder.
+              {serverBulkJob.last_error && <span className="text-rose-300 ml-2">Son hata: {serverBulkJob.last_error}</span>}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ARAMA + FİLTRE + TABLO */}
       <div className="bg-slate-800/50 rounded-xl border border-slate-700/50 shadow-xl overflow-hidden backdrop-blur-sm">
