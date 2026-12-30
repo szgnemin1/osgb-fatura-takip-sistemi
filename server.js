@@ -8375,7 +8375,7 @@ app.get('/api/reconciliation/autopilot-status', authenticateToken, async (req, r
             connections: {
                 whatsapp: {
                     connected: isWaHealthy,
-                    phoneNumber: isWaHealthy ? waConnectedPhone : null
+                    phoneNumber: isWaHealthy ? waUserPhone : null
                 },
                 smtp: {
                     configured: isSmtpHealthy,
