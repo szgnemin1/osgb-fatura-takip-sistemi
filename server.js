@@ -6705,6 +6705,162 @@ app.post('/api/reconciliation/bulk-update-contacts', authenticateToken, async (r
 });
 
 // Fiyat Teklifini WhatsApp ve/veya E-Posta ile PDF Ekli Gönder
+// Sunucu Taraflı Fiyat Teklifi PDF Üreticisi (Tarayıcıyı hiç yormadan anında ~165 KB PDF üretir)
+let cachedServerArialB64 = null;
+let cachedServerLogoB64 = null;
+
+function getServerArialBase64() {
+    if (cachedServerArialB64) return cachedServerArialB64;
+    const candidates = [
+        path.join(__dirname, 'public', 'arialBase64.txt'),
+        path.join(__dirname, 'build', 'arialBase64.txt')
+    ];
+    for (const p of candidates) {
+        if (fs.existsSync(p)) {
+            cachedServerArialB64 = fs.readFileSync(p, 'utf8').trim();
+            return cachedServerArialB64;
+        }
+    }
+    throw new Error('Arial font dosyası (arialBase64.txt) bulunamadı.');
+}
+
+function getServerCompanyLogoBase64() {
+    if (cachedServerLogoB64 !== null) return cachedServerLogoB64;
+    try {
+        const logoTsPath = path.join(__dirname, 'src', 'assets', 'logoBase64.ts');
+        if (fs.existsSync(logoTsPath)) {
+            const raw = fs.readFileSync(logoTsPath, 'utf8');
+            const m = /data:image\/[a-zA-Z+]+;base64,[A-Za-z0-9+/=]+/.exec(raw);
+            cachedServerLogoB64 = m ? m[0] : '';
+            return cachedServerLogoB64;
+        }
+    } catch (_) {}
+    cachedServerLogoB64 = '';
+    return cachedServerLogoB64;
+}
+
+function htmlToPlainParagraphs(html) {
+    let text = String(html || '')
+        .replace(/<\s*br\s*\/?\s*>/gi, '\n')
+        .replace(/<\/\s*(p|div|li|h[1-6]|tr)\s*>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;|&apos;/gi, "'");
+    return text
+        .split(/\r?\n/)
+        .map(line => line.replace(/\s+/g, ' ').trim())
+        .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''));
+}
+
+function generateQuotePdfBufferOnServer({ firmName, quoteYear, introText, footerText, quote }) {
+    const { jsPDF } = require('jspdf');
+    require('jspdf-autotable');
+
+    const safeName = String(firmName || '').trim();
+    const yr = parseInt(quoteYear, 10) || (new Date().getFullYear() + 1);
+    const q = quote || {};
+    const curLimit = Number(q.currentBasePersonLimit) || 0;
+    const newLimit = Number(q.newBasePersonLimit) || curLimit;
+    const curBase = Number(q.currentBaseFee) || 0;
+    const newBase = Number(q.newBaseFee) || 0;
+    const curExtra = Number(q.currentExtraPersonFee) || 0;
+    const newExtra = Number(q.newExtraPersonFee) || 0;
+
+    const applyVars = (tpl) => String(tpl || '')
+        .replace(/\{\{FIRMA_ADI\}\}/g, safeName)
+        .replace(/\{\{YIL\}\}/g, String(yr))
+        .replace(/\{\{ESKI_YIL\}\}/g, String(yr - 1));
+
+    const doc = new jsPDF({ compress: true });
+    doc.setProperties({
+        author: 'Mehmet Emin Sezgin',
+        creator: 'OSGB ProFinans — © 2026 Mehmet Emin Sezgin (PolyForm Noncommercial 1.0.0)',
+        subject: 'OSGB Finans ve Fatura Çıktısı',
+        title: `${yr} Yılı OSGB Fiyat Teklifi - ${safeName}`
+    });
+
+    const arialB64 = getServerArialBase64();
+    doc.addFileToVFS('Arial.ttf', arialB64);
+    doc.addFont('Arial.ttf', 'Arial', 'normal');
+    doc.setFont('Arial', 'normal');
+
+    let currentY = 15;
+    const logoB64 = getServerCompanyLogoBase64();
+    if (logoB64) {
+        try {
+            const imgProps = doc.getImageProperties(logoB64);
+            const maxW = 40;
+            let finalW = maxW;
+            let finalH = (imgProps.height * maxW) / imgProps.width;
+            if (finalH > 25) {
+                finalH = 25;
+                finalW = (imgProps.width * finalH) / imgProps.height;
+            }
+            doc.addImage(logoB64, 'PNG', 14, currentY, finalW, finalH, 'logo', 'FAST');
+            currentY += finalH + 12;
+        } catch (_) {
+            currentY += 15;
+        }
+    } else {
+        currentY += 10;
+    }
+
+    const today = new Date().toLocaleDateString('tr-TR');
+    doc.setFontSize(11);
+    doc.setTextColor(0, 0, 0);
+    doc.text(`Tarih: ${today}`, 196, 25, { align: 'right' });
+
+    const renderParagraphs = (rawHtml, fontSize = 10.5, lineGap = 5.4) => {
+        doc.setFontSize(fontSize);
+        doc.setTextColor(0, 0, 0);
+        const lines = htmlToPlainParagraphs(applyVars(rawHtml));
+        for (const p of lines) {
+            if (!p) {
+                currentY += lineGap * 0.65;
+                continue;
+            }
+            const wrapped = doc.splitTextToSize(p, 182);
+            for (const wl of wrapped) {
+                if (currentY > 278) {
+                    doc.addPage();
+                    currentY = 18;
+                    doc.setFont('Arial', 'normal');
+                    doc.setFontSize(fontSize);
+                }
+                doc.text(wl, 14, currentY);
+                currentY += lineGap;
+            }
+        }
+    };
+
+    renderParagraphs(introText, 10.5, 5.4);
+    currentY += 6;
+
+    doc.autoTable({
+        startY: currentY,
+        head: [['Kalem', 'Eski Değer / Fiyat', 'Yeni Değer / Fiyat']],
+        body: [
+            ['Taban Kişi Limiti', `${curLimit} Kişi`, `${newLimit} Kişi`],
+            ['Taban Ücret (Aylık)', `${curBase.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`, `${newBase.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`],
+            ['Ekstra Kişi Başı Ücret', `${curExtra.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`, `${newExtra.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL`]
+        ],
+        styles: { font: 'Arial', fontStyle: 'normal', fontSize: 10.5, cellPadding: 4.5, textColor: [0, 0, 0], lineColor: [0, 0, 0], lineWidth: 0.15 },
+        headStyles: { fillColor: [241, 245, 249], textColor: [0, 0, 0] },
+        bodyStyles: { fillColor: [255, 255, 255] },
+        margin: { left: 14, right: 14 },
+        theme: 'grid'
+    });
+
+    currentY = (doc.lastAutoTable?.finalY || currentY + 30) + 10;
+    renderParagraphs(footerText, 10, 5.2);
+
+    return Buffer.from(doc.output('arraybuffer'));
+}
+
 // Ortak Teklif Gönderim Fonksiyonu (Hem anlık /api/quotes/send hem arka plan işçisi kullanır)
 async function dispatchQuotePayload({ firmId, firmName, phone, email, channel = 'whatsapp', subject, message, pdfBuffer, fileName }) {
     const safeFileName = String(fileName || 'Fiyat_Teklifi.pdf').replace(/[^\w.-çğıöşüÇĞİÖŞÜ]/g, '_');
@@ -6875,10 +7031,20 @@ async function processBulkSendJob(jobId) {
             let usedWhatsApp = false;
             try {
                 if (job.kind === 'QUOTE') {
-                    if (!item.pdf_path || !fs.existsSync(item.pdf_path)) {
-                        throw new Error('Teklif PDF dosyası sunucuda bulunamadı.');
+                    const qMeta = item.quote_meta ? JSON.parse(item.quote_meta) : {};
+                    const qData = qMeta.quote || qMeta;
+                    let pdfBuffer = null;
+                    if (item.pdf_path && fs.existsSync(item.pdf_path)) {
+                        pdfBuffer = fs.readFileSync(item.pdf_path);
+                    } else {
+                        pdfBuffer = generateQuotePdfBufferOnServer({
+                            firmName: item.firm_name,
+                            quoteYear: qMeta.quoteYear,
+                            introText: qMeta.introText,
+                            footerText: qMeta.footerText,
+                            quote: qData
+                        });
                     }
-                    const pdfBuffer = fs.readFileSync(item.pdf_path);
                     const result = await dispatchQuotePayload({
                         firmId: item.firm_id,
                         firmName: item.firm_name,
@@ -6901,11 +7067,10 @@ async function processBulkSendJob(jobId) {
                         if (firmRow?.data) {
                             try {
                                 const fData = JSON.parse(firmRow.data);
-                                const qMeta = item.quote_meta ? JSON.parse(item.quote_meta) : {};
                                 fData.quoteStatus = fData.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA';
-                                if (qMeta.newBasePersonLimit !== undefined) fData.proposedBasePersonLimit = qMeta.newBasePersonLimit;
-                                if (qMeta.newBaseFee !== undefined) fData.proposedBaseFee = qMeta.newBaseFee;
-                                if (qMeta.newExtraPersonFee !== undefined) fData.proposedExtraPersonFee = qMeta.newExtraPersonFee;
+                                if (qData.newBasePersonLimit !== undefined) fData.proposedBasePersonLimit = qData.newBasePersonLimit;
+                                if (qData.newBaseFee !== undefined) fData.proposedBaseFee = qData.newBaseFee;
+                                if (qData.newExtraPersonFee !== undefined) fData.proposedExtraPersonFee = qData.newExtraPersonFee;
                                 await db.run("UPDATE firms SET data = ? WHERE id = ?", [JSON.stringify(fData), item.firm_id]);
                             } catch (_) {}
                         }
@@ -6915,7 +7080,9 @@ async function processBulkSendJob(jobId) {
                         "UPDATE bulk_send_job_items SET status = 'SENT', error_msg = NULL, sent_at = ? WHERE id = ?",
                         [new Date().toISOString(), item.id]
                     );
-                    try { fs.unlinkSync(item.pdf_path); } catch (_) {}
+                    if (item.pdf_path) {
+                        try { fs.unlinkSync(item.pdf_path); } catch (_) {}
+                    }
                     io.emit('db_updated');
                 } else if (job.kind === 'RECONCILIATION') {
                     const rec = await db.get("SELECT * FROM reconciliations WHERE id = ?", [item.rec_id]);
@@ -7129,6 +7296,66 @@ app.post('/api/quotes/bulk-queue/:jobId/append', authenticateToken, async (req, 
         res.json({ success: true, added, job: updatedJob });
     } catch (e) {
         res.status(500).json({ error: 'Teklif kuyruğuna ekleme hatası: ' + e.message });
+    }
+});
+
+// Doğrudan Hafif JSON ile Sunucu Taraflı Teklif Kuyruğu (PDF üretimi ve gönderim %100 sunucuda)
+app.post('/api/quotes/bulk-queue/start-direct', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const { title, quoteYear, introText, footerText, items } = req.body || {};
+        if (!Array.isArray(items) || items.length === 0) {
+            return res.status(400).json({ error: 'Gönderilecek teklif listesi boş.' });
+        }
+
+        const jobId = `qt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const yr = parseInt(quoteYear, 10) || (new Date().getFullYear() + 1);
+        const safeTitle = String(title || `${yr} Yılı Toplu Fiyat Teklifi (${items.length} firma)`).trim();
+
+        await db.run(
+            "INSERT INTO bulk_send_jobs (id, kind, title, status, total_count, sent_count, failed_count, current_label) VALUES (?, 'QUOTE', ?, 'RUNNING', ?, 0, 0, 'Başlatılıyor...')",
+            [jobId, safeTitle, items.length]
+        );
+
+        for (const it of items) {
+            const safeName = String(it.fileName || `Teklif_${yr}_${it.firmName || 'Firma'}.pdf`).replace(/[^\w.-çğıöşüÇĞİÖŞÜ]/g, '_');
+            const metaPayload = {
+                quoteYear: yr,
+                introText: String(introText || ''),
+                footerText: String(footerText || ''),
+                quote: it.quote || {}
+            };
+            await db.run(
+                `INSERT INTO bulk_send_job_items
+                 (job_id, firm_id, firm_name, channel, phone, email, subject, message, pdf_path, file_name, quote_meta, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'PENDING')`,
+                [
+                    jobId,
+                    it.firmId || null,
+                    String(it.firmName || ''),
+                    it.channel || 'whatsapp',
+                    String(it.phone || '').trim(),
+                    String(it.email || '').trim(),
+                    String(it.subject || ''),
+                    String(it.message || ''),
+                    safeName,
+                    JSON.stringify(metaPayload)
+                ]
+            );
+        }
+
+        const job = await getBulkJobWithCounts(jobId);
+        processBulkSendJob(jobId).catch(err => console.error('[Quote Bulk Direct Start Hata]:', err.message));
+        io.emit('bulk_job_progress', { job });
+
+        res.json({
+            success: true,
+            jobId,
+            job,
+            message: `${items.length} teklif anında sunucu arka plan kuyruğuna alındı. PDFler sunucuda üretilip gönderiliyor — tarayıcıyı kapatsanız bile devam eder.`
+        });
+    } catch (e) {
+        res.status(500).json({ error: 'Teklif kuyruğu başlatılamadı: ' + e.message });
     }
 });
 

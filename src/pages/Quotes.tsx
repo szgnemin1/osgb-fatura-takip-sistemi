@@ -907,81 +907,77 @@ const Quotes = () => {
     if (!ok) return;
 
     bulkCancelRef.current = false;
-    setBulkProgress({ mode: 'send', current: 0, total: totalEligible, label: 'Kuyruk oluşturuluyor...' });
+    setBulkProgress({ mode: 'send', current: 0, total: totalEligible, label: 'Sunucu kuyruğuna aktarılıyor...' });
 
     try {
-      const created = await db.createQuoteBulkQueue(`${quoteYear} Yılı Toplu Fiyat Teklifi (${totalEligible} firma)`, totalEligible);
-      const jobId = created.jobId;
-      let chunk: any[] = [];
-      let processed = 0;
-      let queued = 0;
-      let prepErrors = 0;
+      const items: Array<{
+        firmId: string;
+        firmName: string;
+        phone: string;
+        email: string;
+        channel: 'whatsapp' | 'email';
+        subject: string;
+        message: string;
+        fileName: string;
+        quote: {
+          currentBasePersonLimit: number;
+          newBasePersonLimit: number;
+          currentBaseFee: number;
+          newBaseFee: number;
+          currentExtraPersonFee: number;
+          newExtraPersonFee: number;
+        };
+      }> = [];
 
       for (const firm of targets) {
-        if (bulkCancelRef.current) break;
         const ch = resolveFirmSendChannel(firm);
         if (!ch) continue;
-
-        processed++;
-        setBulkProgress({
-          mode: 'send',
-          current: processed,
-          total: totalEligible,
-          label: `PDF hazırlanıyor: ${firm.name}`,
+        const q = quotesRef.current[firm.id] || {
+          currentBasePersonLimit: firm.basePersonLimit || 0,
+          newBasePersonLimit: firm.proposedBasePersonLimit ?? firm.basePersonLimit ?? 0,
+          currentBaseFee: firm.baseFee || 0,
+          newBaseFee: firm.proposedBaseFee ?? firm.baseFee ?? 0,
+          currentExtraPersonFee: firm.extraPersonFee || 0,
+          newExtraPersonFee: firm.proposedExtraPersonFee ?? firm.extraPersonFee ?? 0,
+        };
+        const safeName = firm.name.replace(/[^\w\s-çğıöşüÇĞİÖŞÜ]/g, '').trim().replace(/\s+/g, '_');
+        items.push({
+          firmId: firm.id,
+          firmName: firm.name,
+          phone: ch === 'whatsapp' ? String(firm.phone || '').trim() : '',
+          email: ch === 'email' ? String(firm.email || '').trim() : '',
+          channel: ch,
+          subject: `${quoteYear} Yılı OSGB Fiyat Teklifi - ${firm.name}`,
+          message: buildDefaultQuoteMessage(firm, q as any),
+          fileName: `Teklif_${quoteYear}_${safeName || 'Firma'}.pdf`,
+          quote: {
+            currentBasePersonLimit: Number(q.currentBasePersonLimit) || 0,
+            newBasePersonLimit: Number(q.newBasePersonLimit) || Number(q.currentBasePersonLimit) || 0,
+            currentBaseFee: Number(q.currentBaseFee) || 0,
+            newBaseFee: Number(q.newBaseFee) || 0,
+            currentExtraPersonFee: Number(q.currentExtraPersonFee) || 0,
+            newExtraPersonFee: Number(q.newExtraPersonFee) || 0,
+          },
         });
-
-        try {
-          const { doc, fileName, quote } = await buildQuotePdf(firm.id);
-          const pdfBase64 = doc.output('datauristring');
-          const subject = `${quoteYear} Yılı OSGB Fiyat Teklifi - ${firm.name}`;
-          const message = buildDefaultQuoteMessage(firm, quote);
-
-          chunk.push({
-            firmId: firm.id,
-            firmName: firm.name,
-            phone: ch === 'whatsapp' ? String(firm.phone || '').trim() : '',
-            email: ch === 'email' ? String(firm.email || '').trim() : '',
-            channel: ch,
-            subject,
-            message,
-            pdfBase64,
-            fileName,
-            quoteMeta: {
-              newBasePersonLimit: quote.newBasePersonLimit,
-              newBaseFee: quote.newBaseFee,
-              newExtraPersonFee: quote.newExtraPersonFee,
-            },
-          });
-
-          if (chunk.length >= 10) {
-            const appRes = await db.appendQuoteBulkQueue(jobId, chunk);
-            queued += appRes.added || chunk.length;
-            chunk = [];
-          }
-        } catch (err) {
-          console.error(`PDF hazırlık hatası (${firm.name}):`, err);
-          prepErrors++;
-        }
       }
 
-      if (chunk.length > 0 && !bulkCancelRef.current) {
-        const appRes = await db.appendQuoteBulkQueue(jobId, chunk);
-        queued += appRes.added || chunk.length;
-        chunk = [];
-      }
-
-      if (bulkCancelRef.current || queued === 0) {
-        await db.clearBulkJob(jobId).catch(() => {});
-        showToast('info', bulkCancelRef.current ? 'Kuyruk hazırlığı iptal edildi.' : 'Hiçbir teklif kuyruğa eklenemedi.');
+      if (items.length === 0) {
+        showToast('error', 'Gönderilecek uygun firma bulunamadı.');
         return;
       }
 
-      const startRes = await db.startQuoteBulkQueue(jobId);
+      const startRes = await db.startDirectQuoteBulkQueue({
+        title: `${quoteYear} Yılı Toplu Fiyat Teklifi (${items.length} firma)`,
+        quoteYear,
+        introText,
+        footerText,
+        items,
+      });
       setServerBulkJob(startRes.job || null);
       prevJobStatusRef.current = startRes.job?.status || 'RUNNING';
       showToast(
-        prepErrors > 0 ? 'info' : 'success',
-        `${queued} teklif sunucu arka plan kuyruğuna alındı. Tarayıcıyı kapatsanız bile gönderim devam eder.${prepErrors ? ` (${prepErrors} PDF hazırlanamadı)` : ''}`
+        'success',
+        `${items.length} teklif anında sunucu kuyruğuna alındı! PDFler sunucuda üretilip gönderiliyor — tarayıcıyı kapatsanız bile devam eder.`
       );
     } catch (err: any) {
       showToast('error', err.message || 'Toplu gönderim kuyruğu başlatılamadı.');

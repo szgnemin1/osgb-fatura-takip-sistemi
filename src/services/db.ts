@@ -1586,5 +1586,39 @@ export const db = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Arka plan teklif gönderimi başlatılamadı.');
     return data;
+  },
+
+  startDirectQuoteBulkQueue: async (payload: {
+    title: string;
+    quoteYear: number;
+    introText: string;
+    footerText: string;
+    items: Array<{
+      firmId: string;
+      firmName: string;
+      phone: string;
+      email: string;
+      channel: 'whatsapp' | 'email';
+      subject: string;
+      message: string;
+      fileName: string;
+      quote: {
+        currentBasePersonLimit: number;
+        newBasePersonLimit: number;
+        currentBaseFee: number;
+        newBaseFee: number;
+        currentExtraPersonFee: number;
+        newExtraPersonFee: number;
+      };
+    }>;
+  }): Promise<{ success: boolean; jobId: string; job: any; message?: string }> => {
+    const res = await fetchWithAuth('/api/quotes/bulk-queue/start-direct', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Toplu teklif kuyruğu başlatılamadı.');
+    return data;
   }
 };
