@@ -1620,5 +1620,47 @@ export const db = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Toplu teklif kuyruğu başlatılamadı.');
     return data;
+  },
+
+  getWaAntiBanSettings: async (): Promise<{
+    config: {
+      enabled: boolean;
+      minDelaySec: number;
+      maxDelaySec: number;
+      batchSize: number;
+      batchPauseMin: number;
+      dailyLimit: number;
+      workingHoursOnly: boolean;
+      workStartHour: number;
+      workEndHour: number;
+      preferEmailFirst: boolean;
+      varyText: boolean;
+    };
+    todayWaSentCount: number;
+    remainingToday: number;
+    withinWorkingHours: boolean;
+  }> => {
+    const res = await fetchWithAuth('/api/whatsapp/antiban-settings');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Anti-Ban ayarları alınamadı.');
+    return data;
+  },
+
+  saveWaAntiBanSettings: async (config: any): Promise<{
+    success: boolean;
+    config: any;
+    todayWaSentCount: number;
+    remainingToday: number;
+    withinWorkingHours: boolean;
+    message?: string;
+  }> => {
+    const res = await fetchWithAuth('/api/whatsapp/antiban-settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Anti-Ban ayarları kaydedilemedi.');
+    return data;
   }
 };

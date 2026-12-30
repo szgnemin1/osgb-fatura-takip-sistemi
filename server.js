@@ -1986,6 +1986,9 @@ app.post('/api/save', authenticateToken, async (req, res) => {
             if (incomingSettings.reconciliationSchedules === undefined && existingSettings.reconciliationSchedules !== undefined) {
                 mergedSettings.reconciliationSchedules = existingSettings.reconciliationSchedules;
             }
+            if (incomingSettings.waAntiBanConfig === undefined && existingSettings.waAntiBanConfig !== undefined) {
+                mergedSettings.waAntiBanConfig = existingSettings.waAntiBanConfig;
+            }
             await db.run(`INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)`, JSON.stringify(mergedSettings));
         }
 
@@ -6084,7 +6087,7 @@ async function sendReconciliationEmail(firm, rec, approvalUrl, pdfBuffer, filena
 }
 
 // Birleşik Çoklu Kanal Gönderim Fonksiyonu (WhatsApp + E-Posta)
-async function dispatchReconciliationItem(rec, req, stage = 'INITIAL') {
+async function dispatchReconciliationItem(rec, req, stage = 'INITIAL', opts = {}) {
     const firm = await getFirmById(rec.firm_id);
     if (!firm) throw new Error('Firma kaydı bulunamadı.');
 
@@ -6110,11 +6113,27 @@ async function dispatchReconciliationItem(rec, req, stage = 'INITIAL') {
     const sentChannelsList = [];
     const errors = [];
 
-    // 1. WhatsApp Gönderimi (Eğer telefon varsa)
-    if (hasPhone) {
+    const preferEmailFirst = Boolean(opts && opts.preferEmailFirst);
+    const varyText = Boolean(opts && opts.varyText);
+    const itemIndex = Number(opts && opts.itemIndex) || 0;
+
+    // E-posta Öncelikli Mod: E-posta varsa önce E-posta gönder; başarılı olursa WhatsApp hakkını koru
+    if (preferEmailFirst && hasEmail) {
+        try {
+            await sendReconciliationEmail(firm, rec, approvalUrl, pdfBuffer, filename, stage);
+            sentChannelsList.push('EMAIL');
+        } catch (mailErr) {
+            console.error(`E-posta gönderim hatası (${targetEmail}):`, mailErr.message);
+            errors.push(`E-Posta: ${mailErr.message}`);
+        }
+    }
+
+    // WhatsApp Gönderimi (E-posta öncelikli modda e-posta gittiyse atlanır)
+    if (hasPhone && !(preferEmailFirst && sentChannelsList.includes('EMAIL'))) {
         if (isWaConnected && waSocket) {
             try {
-                const caption = buildReconciliationCaption(firm, rec, approvalUrl, stage);
+                const rawCaption = buildReconciliationCaption(firm, rec, approvalUrl, stage);
+                const caption = varyText ? applyAntiBanTextVariation(rawCaption, itemIndex) : rawCaption;
                 const jid = `${targetPhone}@s.whatsapp.net`;
                 await waSocket.sendMessage(jid, {
                     document: pdfBuffer,
@@ -6143,8 +6162,8 @@ async function dispatchReconciliationItem(rec, req, stage = 'INITIAL') {
         }
     }
 
-    // 2. E-Posta Gönderimi (Eğer e-posta varsa)
-    if (hasEmail) {
+    // E-Posta Gönderimi (Standart modda telefonla birlikte gönderilir)
+    if (hasEmail && !sentChannelsList.includes('EMAIL') && !(preferEmailFirst && hasEmail)) {
         try {
             await sendReconciliationEmail(firm, rec, approvalUrl, pdfBuffer, filename, stage);
             sentChannelsList.push('EMAIL');
@@ -6977,11 +6996,137 @@ async function getBulkJobWithCounts(jobId) {
     };
 }
 
+// Akıllı WhatsApp Anti-Ban Koruması (Ayarlanabilir Hız Limiti, Parti Molası, Günlük Kota, Mesai Saati, E-Posta Önceliği)
+const DEFAULT_WA_ANTIBAN_CONFIG = {
+    enabled: true,
+    minDelaySec: 25,
+    maxDelaySec: 55,
+    batchSize: 10,
+    batchPauseMin: 5,
+    dailyLimit: 35,
+    workingHoursOnly: true,
+    workStartHour: 9,
+    workEndHour: 18,
+    preferEmailFirst: false,
+    varyText: true
+};
+
+function normalizeWaAntiBanConfig(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const clampInt = (v, min, max, fallback) => {
+        const n = parseInt(v, 10);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+    };
+    const minDelaySec = clampInt(src.minDelaySec, 5, 300, DEFAULT_WA_ANTIBAN_CONFIG.minDelaySec);
+    const maxDelaySec = Math.max(minDelaySec, clampInt(src.maxDelaySec, minDelaySec, 600, DEFAULT_WA_ANTIBAN_CONFIG.maxDelaySec));
+    const workStartHour = clampInt(src.workStartHour, 0, 23, DEFAULT_WA_ANTIBAN_CONFIG.workStartHour);
+    const workEndHour = Math.max(workStartHour + 1, clampInt(src.workEndHour, 1, 24, DEFAULT_WA_ANTIBAN_CONFIG.workEndHour));
+    return {
+        enabled: src.enabled !== false,
+        minDelaySec,
+        maxDelaySec,
+        batchSize: clampInt(src.batchSize, 0, 100, DEFAULT_WA_ANTIBAN_CONFIG.batchSize),
+        batchPauseMin: clampInt(src.batchPauseMin, 1, 60, DEFAULT_WA_ANTIBAN_CONFIG.batchPauseMin),
+        dailyLimit: clampInt(src.dailyLimit, 1, 500, DEFAULT_WA_ANTIBAN_CONFIG.dailyLimit),
+        workingHoursOnly: src.workingHoursOnly !== false,
+        workStartHour,
+        workEndHour,
+        preferEmailFirst: src.preferEmailFirst === true,
+        varyText: src.varyText !== false
+    };
+}
+
+async function getWaAntiBanConfig() {
+    if (!db) return { ...DEFAULT_WA_ANTIBAN_CONFIG };
+    try {
+        const row = await db.get("SELECT data FROM global_settings WHERE id = 1");
+        if (!row?.data) return { ...DEFAULT_WA_ANTIBAN_CONFIG };
+        const parsed = JSON.parse(row.data);
+        return normalizeWaAntiBanConfig(parsed.waAntiBanConfig);
+    } catch (_) {
+        return { ...DEFAULT_WA_ANTIBAN_CONFIG };
+    }
+}
+
+function getIstanbulTodayStr() {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Istanbul',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).formatToParts(new Date());
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    return `${map.year}-${map.month}-${map.day}`;
+}
+
+function getIstanbulCurrentHour() {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Europe/Istanbul',
+        hour: '2-digit',
+        hour12: false
+    }).formatToParts(new Date());
+    const h = parts.find(p => p.type === 'hour')?.value || '12';
+    return parseInt(h, 10) % 24;
+}
+
+function isWithinWorkingHours(cfg) {
+    if (!cfg || !cfg.workingHoursOnly) return true;
+    const hour = getIstanbulCurrentHour();
+    return hour >= cfg.workStartHour && hour < cfg.workEndHour;
+}
+
+async function getTodayOutgoingWaCount() {
+    if (!db) return 0;
+    try {
+        const today = getIstanbulTodayStr();
+        const row = await db.get(
+            "SELECT COUNT(*) AS cnt FROM whatsapp_messages WHERE direction = 'OUTGOING' AND system = 'fatura' AND substr(timestamp, 1, 10) = ?",
+            [today]
+        );
+        return Number(row?.cnt) || 0;
+    } catch (_) {
+        return 0;
+    }
+}
+
+const ANTIBAN_CLOSINGS = [
+    'İyi çalışmalar dileriz.',
+    'Bilgilerinize sunar, iyi günler dileriz.',
+    'Herhangi bir sorunuz olursa bizimle iletişime geçebilirsiniz.',
+    'Geri dönüşünüz için şimdiden teşekkür ederiz.',
+    'Sağlıklı ve verimli çalışmalar dileriz.'
+];
+
+function applyAntiBanTextVariation(text, idx = 0) {
+    const base = String(text || '').trim();
+    const closing = ANTIBAN_CLOSINGS[Math.abs(parseInt(idx, 10) || 0) % ANTIBAN_CLOSINGS.length];
+    const refCode = `${String((parseInt(idx, 10) || 0) + 1).padStart(2, '0')}${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+    return `${base}\n\n${closing}\n_Ref: ${refCode}_`;
+}
+
+async function sleepInterruptible(ms, jobId) {
+    const totalMs = Math.max(0, Number(ms) || 0);
+    const sliceMs = 1000;
+    let elapsed = 0;
+    while (elapsed < totalMs) {
+        if (pausedBulkJobs.has(jobId)) return false;
+        const step = Math.min(sliceMs, totalMs - elapsed);
+        await new Promise(r => setTimeout(r, step));
+        elapsed += step;
+    }
+    return !pausedBulkJobs.has(jobId);
+}
+
 // Arka Plan Toplu Gönderim İşçisi (Teklif & Mutabakat — Tarayıcı/Oturum bağımsız)
 async function processBulkSendJob(jobId) {
     if (!db || !jobId || activeBulkJobWorkers.has(jobId)) return;
     activeBulkJobWorkers.add(jobId);
     pausedBulkJobs.delete(jobId);
+
+    let waSentInRun = 0;
+    let itemIndex = 0;
 
     try {
         while (true) {
@@ -7021,6 +7166,30 @@ async function processBulkSendJob(jobId) {
                 break;
             }
 
+            const antiBan = await getWaAntiBanConfig();
+            const mayUseWhatsApp = item.channel !== 'email' && !(antiBan.enabled && antiBan.preferEmailFirst && item.email && String(item.email).includes('@'));
+            if (antiBan.enabled && mayUseWhatsApp) {
+                if (antiBan.workingHoursOnly && !isWithinWorkingHours(antiBan)) {
+                    const pauseMsg = `Mesai saatleri (${String(antiBan.workStartHour).padStart(2, '0')}:00-${String(antiBan.workEndHour).padStart(2, '0')}:00) dışında — mesai başlayınca devam edebilirsiniz.`;
+                    await db.run(
+                        "UPDATE bulk_send_jobs SET status = 'PAUSED', current_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        [pauseMsg, jobId]
+                    );
+                    io.emit('bulk_job_progress', { job: await getBulkJobWithCounts(jobId) });
+                    break;
+                }
+                const todayWaCount = await getTodayOutgoingWaCount();
+                if (todayWaCount >= antiBan.dailyLimit) {
+                    const pauseMsg = `Günlük WhatsApp limiti (${todayWaCount}/${antiBan.dailyLimit}) doldu — yarın kaldığı yerden devam edebilirsiniz.`;
+                    await db.run(
+                        "UPDATE bulk_send_jobs SET status = 'PAUSED', current_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        [pauseMsg, jobId]
+                    );
+                    io.emit('bulk_job_progress', { job: await getBulkJobWithCounts(jobId) });
+                    break;
+                }
+            }
+
             const chLabel = item.channel === 'email' ? 'E-Posta' : (item.channel === 'both' ? 'WP + Mail' : 'WhatsApp');
             await db.run(
                 "UPDATE bulk_send_jobs SET current_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -7045,14 +7214,21 @@ async function processBulkSendJob(jobId) {
                             quote: qData
                         });
                     }
+                    const effectiveChannel = (antiBan.enabled && antiBan.preferEmailFirst && item.email && String(item.email).includes('@'))
+                        ? 'email'
+                        : (item.channel || 'whatsapp');
+                    const messageText = (antiBan.enabled && antiBan.varyText && effectiveChannel !== 'email')
+                        ? applyAntiBanTextVariation(item.message, itemIndex)
+                        : item.message;
+
                     const result = await dispatchQuotePayload({
                         firmId: item.firm_id,
                         firmName: item.firm_name,
                         phone: item.phone,
                         email: item.email,
-                        channel: item.channel || 'whatsapp',
+                        channel: effectiveChannel,
                         subject: item.subject,
-                        message: item.message,
+                        message: messageText,
                         pdfBuffer,
                         fileName: item.file_name || 'Fiyat_Teklifi.pdf'
                     });
@@ -7087,7 +7263,11 @@ async function processBulkSendJob(jobId) {
                 } else if (job.kind === 'RECONCILIATION') {
                     const rec = await db.get("SELECT * FROM reconciliations WHERE id = ?", [item.rec_id]);
                     if (!rec) throw new Error('Mutabakat kaydı bulunamadı.');
-                    const result = await dispatchReconciliationItem(rec, null, job.stage || 'INITIAL');
+                    const result = await dispatchReconciliationItem(rec, null, job.stage || 'INITIAL', {
+                        preferEmailFirst: antiBan.enabled && antiBan.preferEmailFirst,
+                        varyText: antiBan.enabled && antiBan.varyText,
+                        itemIndex
+                    });
                     usedWhatsApp = result.sentChannels === 'WHATSAPP' || result.sentChannels === 'BOTH';
                     await db.run(
                         "UPDATE bulk_send_job_items SET status = 'SENT', error_msg = NULL, sent_at = ? WHERE id = ?",
@@ -7115,6 +7295,9 @@ async function processBulkSendJob(jobId) {
                 );
             }
 
+            itemIndex++;
+            if (usedWhatsApp) waSentInRun++;
+
             const counts = await getBulkJobWithCounts(jobId);
             await db.run(
                 "UPDATE bulk_send_jobs SET sent_count = ?, failed_count = ?, total_count = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -7122,8 +7305,30 @@ async function processBulkSendJob(jobId) {
             );
             io.emit('bulk_job_progress', { job: counts });
 
-            const delayMs = usedWhatsApp ? (Math.floor(Math.random() * 1000) + 2500) : 500;
-            await new Promise(r => setTimeout(r, delayMs));
+            if (counts.pending_count > 0) {
+                if (usedWhatsApp && antiBan.enabled) {
+                    if (antiBan.batchSize > 0 && waSentInRun % antiBan.batchSize === 0) {
+                        const pauseSec = antiBan.batchPauseMin * 60 + Math.floor(Math.random() * 61);
+                        await db.run(
+                            "UPDATE bulk_send_jobs SET current_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            [`Anti-Ban parti molası (~${Math.round(pauseSec / 60)} dk dinlenme)...`, jobId]
+                        );
+                        io.emit('bulk_job_progress', { job: await getBulkJobWithCounts(jobId) });
+                        await sleepInterruptible(pauseSec * 1000, jobId);
+                    } else {
+                        const delaySec = Math.floor(Math.random() * (antiBan.maxDelaySec - antiBan.minDelaySec + 1)) + antiBan.minDelaySec;
+                        await db.run(
+                            "UPDATE bulk_send_jobs SET current_label = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            [`Anti-Ban güvenli bekleme (${delaySec} sn)...`, jobId]
+                        );
+                        io.emit('bulk_job_progress', { job: await getBulkJobWithCounts(jobId) });
+                        await sleepInterruptible(delaySec * 1000, jobId);
+                    }
+                } else {
+                    const delayMs = usedWhatsApp ? (Math.floor(Math.random() * 1000) + 2500) : 500;
+                    await sleepInterruptible(delayMs, jobId);
+                }
+            }
         }
     } catch (workerErr) {
         console.error(`[Arka Plan Toplu Gönderim] İşçi hatası (${jobId}):`, workerErr.message);
@@ -7131,6 +7336,47 @@ async function processBulkSendJob(jobId) {
         activeBulkJobWorkers.delete(jobId);
     }
 }
+
+// Akıllı WhatsApp Anti-Ban Ayar API'leri
+app.get('/api/whatsapp/antiban-settings', authenticateToken, async (req, res) => {
+    try {
+        const config = await getWaAntiBanConfig();
+        const todayWaSentCount = await getTodayOutgoingWaCount();
+        res.json({
+            config,
+            todayWaSentCount,
+            remainingToday: Math.max(0, config.dailyLimit - todayWaSentCount),
+            withinWorkingHours: isWithinWorkingHours(config)
+        });
+    } catch (e) {
+        res.status(500).json({ error: 'Anti-Ban ayarları alınamadı: ' + e.message });
+    }
+});
+
+app.post('/api/whatsapp/antiban-settings', authenticateToken, async (req, res) => {
+    try {
+        if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
+        const normalized = normalizeWaAntiBanConfig(req.body?.config || req.body);
+        const settingsRow = await db.get("SELECT data FROM global_settings WHERE id = 1");
+        let globalSettings = {};
+        try { if (settingsRow?.data) globalSettings = JSON.parse(settingsRow.data); } catch (_) {}
+        globalSettings.waAntiBanConfig = normalized;
+        await db.run("INSERT OR REPLACE INTO global_settings (id, data) VALUES (1, ?)", [JSON.stringify(globalSettings)]);
+        await logAuditEvent(req, 'WA_ANTIBAN_SETTINGS_UPDATED', normalized, 'SUCCESS');
+        io.emit('db_updated');
+        const todayWaSentCount = await getTodayOutgoingWaCount();
+        res.json({
+            success: true,
+            config: normalized,
+            todayWaSentCount,
+            remainingToday: Math.max(0, normalized.dailyLimit - todayWaSentCount),
+            withinWorkingHours: isWithinWorkingHours(normalized),
+            message: 'WhatsApp Anti-Ban koruma ayarları kaydedildi.'
+        });
+    } catch (e) {
+        res.status(500).json({ error: 'Anti-Ban ayarları kaydedilemedi: ' + e.message });
+    }
+});
 
 // Ortak Arka Plan Toplu Gönderim Kuyruk API'leri
 app.get('/api/bulk-jobs/latest', authenticateToken, async (req, res) => {

@@ -11,6 +11,7 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import * as XLSX from 'xlsx';
 import { ReconciliationItem, WhatsAppStatus, SmtpConfig, ReconciliationStats, ReconciliationStage, QuarterScheduleInfo, AutopilotStatus } from '../types';
+import { WaAntiBanModal } from '../components/WaAntiBanModal';
 
 export const Reconciliation: React.FC = () => {
   const getInitialCutoffDate = () => {
@@ -28,6 +29,15 @@ export const Reconciliation: React.FC = () => {
   const [isTogglingAutopilot, setIsTogglingAutopilot] = useState(false);
   const [showManualTools, setShowManualTools] = useState(false);
   const [showAutopilotLogsModal, setShowAutopilotLogsModal] = useState(false);
+  const [showAntiBanModal, setShowAntiBanModal] = useState(false);
+  const [antiBanStatus, setAntiBanStatus] = useState<{ config: any; todayWaSentCount: number; remainingToday: number; withinWorkingHours: boolean } | null>(null);
+
+  const loadAntiBanStatus = async () => {
+    try {
+      const res = await db.getWaAntiBanSettings();
+      setAntiBanStatus(res);
+    } catch (_) {}
+  };
   const [reconBulkJob, setReconBulkJob] = useState<any | null>(null);
   const [isControllingReconJob, setIsControllingReconJob] = useState(false);
   const prevReconJobRef = React.useRef<{ status: string | null; sent: number }>({ status: null, sent: 0 });
@@ -304,6 +314,7 @@ export const Reconciliation: React.FC = () => {
 
   useEffect(() => {
     loadReconBulkJob();
+    loadAntiBanStatus();
   }, []);
 
   useEffect(() => {
@@ -1120,6 +1131,23 @@ export const Reconciliation: React.FC = () => {
           >
             <Settings className="w-3.5 h-3.5 text-blue-400" />
             <span>Ayarlar</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAntiBanModal(true)}
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
+              antiBanStatus?.config?.enabled === false
+                ? 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40'
+            }`}
+            title="WhatsApp hız limiti, parti molası, günlük kota ve E-posta öncelikli mod ayarları"
+          >
+            <ShieldAlert className="w-3.5 h-3.5" />
+            <span>
+              WP Anti-Ban
+              {antiBanStatus ? ` (${antiBanStatus.todayWaSentCount}/${antiBanStatus.config.dailyLimit})` : ''}
+            </span>
           </button>
 
           {isAutopilotActive && (
@@ -3666,6 +3694,15 @@ export const Reconciliation: React.FC = () => {
           </div>
         );
       })()}
+
+      <WaAntiBanModal
+        open={showAntiBanModal}
+        onClose={() => setShowAntiBanModal(false)}
+        onSaved={(st) => {
+          setAntiBanStatus(st);
+          setSuccessMsg('WhatsApp Anti-Ban koruma ayarları kaydedildi.');
+        }}
+      />
 
     </div>
   );

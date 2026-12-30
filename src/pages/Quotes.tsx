@@ -5,8 +5,9 @@ import { trIncludes } from '../utils/turkishSearch';
 import { Firm, PricingModel, GlobalSettings } from '../types';
 import {
   FileSignature, Search, Download, Settings, X, Save, CheckCircle,
-  Clock, Filter, Send, Mail, MessageSquare, Loader2, FolderArchive, AlertCircle
+  Clock, Filter, Send, Mail, MessageSquare, Loader2, FolderArchive, AlertCircle, ShieldAlert
 } from 'lucide-react';
+import { WaAntiBanModal } from '../components/WaAntiBanModal';
 import { COMPANY_LOGO_BASE64 } from '../assets/logoBase64';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
@@ -64,12 +65,19 @@ const removeQuoteDraft = (firmId: string) => {
   }
 };
 
-// Telefon varsa WhatsApp (öncelikli), yoksa geçerli e-posta varsa E-posta, ikisi de yoksa null
-const resolveFirmSendChannel = (firm: Firm): 'whatsapp' | 'email' | null => {
+// preferEmailFirst=true ise E-posta öncelikli; değilse Telefon (WhatsApp) öncelikli
+const resolveFirmSendChannel = (firm: Firm, preferEmailFirst = false): 'whatsapp' | 'email' | null => {
   const phoneDigits = String(firm.phone || '').replace(/\D/g, '');
-  if (phoneDigits.length >= 10) return 'whatsapp';
+  const hasPhone = phoneDigits.length >= 10;
   const email = String(firm.email || '').trim();
-  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return 'email';
+  const hasEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  if (preferEmailFirst) {
+    if (hasEmail) return 'email';
+    if (hasPhone) return 'whatsapp';
+    return null;
+  }
+  if (hasPhone) return 'whatsapp';
+  if (hasEmail) return 'email';
   return null;
 };
 
@@ -196,6 +204,15 @@ const Quotes = () => {
   const [serverBulkJob, setServerBulkJob] = useState<any | null>(null);
   const [isControllingJob, setIsControllingJob] = useState(false);
   const prevJobStatusRef = useRef<string | null>(null);
+  const [showAntiBanModal, setShowAntiBanModal] = useState(false);
+  const [antiBanStatus, setAntiBanStatus] = useState<{ config: any; todayWaSentCount: number; remainingToday: number; withinWorkingHours: boolean } | null>(null);
+
+  const loadAntiBanStatus = async () => {
+    try {
+      const res = await db.getWaAntiBanSettings();
+      setAntiBanStatus(res);
+    } catch (_) {}
+  };
 
   const loadServerBulkJob = async () => {
     try {
@@ -213,6 +230,7 @@ const Quotes = () => {
 
   useEffect(() => {
     loadServerBulkJob();
+    loadAntiBanStatus();
   }, []);
 
   useEffect(() => {
@@ -880,11 +898,12 @@ const Quotes = () => {
       return;
     }
 
+    const preferEmailFirst = Boolean(antiBanStatus?.config?.enabled && antiBanStatus?.config?.preferEmailFirst);
     let wpCount = 0;
     let mailCount = 0;
     let skipCount = 0;
     targets.forEach(f => {
-      const ch = resolveFirmSendChannel(f);
+      const ch = resolveFirmSendChannel(f, preferEmailFirst);
       if (ch === 'whatsapp') wpCount++;
       else if (ch === 'email') mailCount++;
       else skipCount++;
@@ -930,7 +949,7 @@ const Quotes = () => {
       }> = [];
 
       for (const firm of targets) {
-        const ch = resolveFirmSendChannel(firm);
+        const ch = resolveFirmSendChannel(firm, preferEmailFirst);
         if (!ch) continue;
         const q = quotesRef.current[firm.id] || {
           currentBasePersonLimit: firm.basePersonLimit || 0,
@@ -1202,10 +1221,27 @@ const Quotes = () => {
             disabled={Boolean(bulkProgress) || activeTargetCount === 0}
             onClick={handleBulkSendQuotes}
             className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-bold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 shadow-md transition-all active:scale-95"
-            title="Öncelik WhatsApp, telefon yoksa E-posta ile PDF teklif gönderir"
+            title="Öncelik WhatsApp (veya E-Posta Öncelikli Mod açıksa E-Posta) ile PDF teklif gönderir"
           >
             <Send className="w-4 h-4" />
             <span>Toplu Gönder (WP / Mail) ({activeTargetCount})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAntiBanModal(true)}
+            className={`font-bold text-xs px-3 py-2 rounded-lg flex items-center gap-1.5 border transition-colors ${
+              antiBanStatus?.config?.enabled === false
+                ? 'bg-slate-700/60 hover:bg-slate-700 text-slate-300 border-slate-600'
+                : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40'
+            }`}
+            title="WhatsApp hız limiti, parti molası, günlük kota ve E-posta öncelikli mod ayarları"
+          >
+            <ShieldAlert className="w-4 h-4" />
+            <span>
+              WP Anti-Ban
+              {antiBanStatus ? ` (${antiBanStatus.todayWaSentCount}/${antiBanStatus.config.dailyLimit})` : ''}
+            </span>
           </button>
 
           {selectedIds.size > 0 && (
@@ -1808,6 +1844,15 @@ const Quotes = () => {
           </div>
         </div>
       )}
+
+      <WaAntiBanModal
+        open={showAntiBanModal}
+        onClose={() => setShowAntiBanModal(false)}
+        onSaved={(st) => {
+          setAntiBanStatus(st);
+          showToast('success', 'WhatsApp Anti-Ban koruma ayarları kaydedildi.');
+        }}
+      />
     </div>
   );
 };
