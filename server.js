@@ -4569,35 +4569,8 @@ async function initWhatsApp() {
 
                     console.log(`[WhatsApp Gelen Kutusu] ${firmName} (${resolvedPhone}) yanıtı kaydedildi: "${text}" (Okunmamış: ${unreadCount})`);
 
-                    // Eğer aktif bir mutabakatı varsa, onay linkine yönlendirici yanıt vermeye devam et
-                    if (rec) {
-                        const firmObj = await getFirmById(rec.firm_id);
-                        const displayFirmName = firmObj?.name || firmName || 'Değerli Müşterimiz';
-                        const approvalUrl = `${getBaseUrl()}/mutabakat/${rec.token}`;
-
-                        const replyMsg = 
-                            `Sayın Yetkili (*${displayFirmName}*),\n\n` +
-                            `Cari hesap mutabakat işlemlerinizi resmi olarak onaylamak veya varsa itirazınızı iletmek için şirket yetkilisinin *Adı, Soyadı ve Görevi* ile birlikte aşağıdaki bağlantı üzerinden işlem yapılması gerekmektedir:\n\n` +
-                            `🌐 *Resmi Onay Bağlantısı:*\n` +
-                            `${approvalUrl}\n\n` +
-                            `Saygılarımızla,\n*OSGB Finans & Muhasebe Yönetimi*`;
-
-                        try {
-                            await waSocket.sendMessage(remoteJid, { text: replyMsg }, { quoted: msg });
-                            await logOutgoingWhatsAppMessage({
-                                firmId,
-                                firmName: displayFirmName,
-                                phone: resolvedPhone,
-                                messageType: 'RECONCILIATION',
-                                content: replyMsg,
-                                system: 'fatura'
-                            });
-                        } catch (sendErr) {
-                            if (resolvedPhone) {
-                                await waSocket.sendMessage(`${resolvedPhone}@s.whatsapp.net`, { text: replyMsg }, { quoted: msg }).catch(() => {});
-                            }
-                        }
-                    }
+                    // Cari Mutabakat otomatik geri cevap verme sistemi kullanıcı isteğiyle devre dışı bırakıldı.
+                    // Gelen mesajlar yalnızca Gelen Kutusu'na kaydedilir ve ön yüze bildirilir.
                     continue;
                 }
             } catch (e) {
@@ -7402,9 +7375,23 @@ app.post('/api/reconciliation/send-batch', authenticateToken, async (req, res) =
 
         const recs = await db.all(query, params);
 
+        const explicitSelection = Array.isArray(firmIds) && firmIds.length > 0;
         const eligibleRecs = [];
+        let skippedAlreadySent = 0;
         for (const r of recs) {
             if ((Number(r.balance) || 0) <= 0.01) continue;
+            // Toplu gönderimde daha önce gönderilmiş veya yanıtlanmış firmalara tekrar gönderilmez
+            if (!explicitSelection) {
+                if (stage === 'INITIAL') {
+                    if (r.sent_at || r.status === 'SENT' || r.response_status) {
+                        skippedAlreadySent++;
+                        continue;
+                    }
+                } else if (r.response_status) {
+                    skippedAlreadySent++;
+                    continue;
+                }
+            }
             const firm = await getFirmById(r.firm_id);
             const hasPhone = Boolean(formatPhoneForWhatsApp(r.phone || firm?.phone));
             const hasEmail = Boolean((r.email || firm?.email || '').trim().includes('@'));
@@ -7420,7 +7407,11 @@ app.post('/api/reconciliation/send-batch', authenticateToken, async (req, res) =
         }
 
         if (eligibleRecs.length === 0) {
-            return res.status(400).json({ error: 'Gönderilecek borçlu ve geçerli iletişim bilgisi (Telefon veya E-posta) bulunan firma bulunamadı.' });
+            return res.status(400).json({
+                error: skippedAlreadySent > 0
+                    ? `Gönderilecek yeni firma kalmadı (${skippedAlreadySent} firmaya daha önce gönderilmiş / yanıt alınmış).`
+                    : 'Gönderilecek borçlu ve geçerli iletişim bilgisi (Telefon veya E-posta) bulunan firma bulunamadı.'
+            });
         }
 
         const jobId = `rc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -7445,9 +7436,10 @@ app.post('/api/reconciliation/send-batch', authenticateToken, async (req, res) =
         res.json({
             success: true,
             total: eligibleRecs.length,
+            skippedAlreadySent,
             jobId,
             job,
-            message: `${eligibleRecs.length} firmaya arka plan mutabakat gönderimi başlatıldı. Tarayıcıyı kapatsanız da gönderim devam eder.`
+            message: `${eligibleRecs.length} firmaya arka plan mutabakat gönderimi başlatıldı.${skippedAlreadySent > 0 ? ` (${skippedAlreadySent} daha önce gönderilmiş firma atlandı)` : ''} Tarayıcıyı kapatsanız da gönderim devam eder.`
         });
     } catch (e) {
         console.error('Toplu gönderim başlatma hatası:', e);

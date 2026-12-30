@@ -860,9 +860,23 @@ const Quotes = () => {
 
   // Toplu Gönderim — Sunucu Arka Plan Kuyruğu (Tarayıcı kapansa / oturum kapansa da devam eder)
   const handleBulkSendQuotes = async () => {
-    const targets = getTargetFirms();
-    if (targets.length === 0) {
+    const rawTargets = getTargetFirms();
+    if (rawTargets.length === 0) {
       showToast('info', 'Gönderilecek firma bulunamadı.');
+      return;
+    }
+
+    // Elle seçim yapılmadıysa daha önce gönderilmiş (ONAYDA) veya onaylanmış (ONAYLANDI) firmalara tekrar gönderme
+    const isManualPick = selectedIds.size > 0;
+    const alreadySentCount = isManualPick
+      ? 0
+      : rawTargets.filter(f => f.quoteStatus === 'ONAYDA' || f.quoteStatus === 'ONAYLANDI').length;
+    const targets = isManualPick
+      ? rawTargets
+      : rawTargets.filter(f => f.quoteStatus !== 'ONAYDA' && f.quoteStatus !== 'ONAYLANDI');
+
+    if (targets.length === 0) {
+      showToast('info', 'Gönderilecek yeni firma kalmadı; seçili listedeki tüm firmalara daha önce teklif gönderilmiş.');
       return;
     }
 
@@ -883,9 +897,10 @@ const Quotes = () => {
     }
 
     const ok = window.confirm(
-      `Arka Plan Toplu Fiyat Teklifi Gönderimi (${targets.length} firma):\n\n` +
+      `Arka Plan Toplu Fiyat Teklifi Gönderimi (${targets.length} yeni firma):\n\n` +
       `• WhatsApp (öncelikli): ${wpCount} firma\n` +
       `• E-posta: ${mailCount} firma\n` +
+      (alreadySentCount > 0 ? `• Daha önce gönderilmiş / onayda / onaylı (atlanacak): ${alreadySentCount} firma\n` : '') +
       `• İletişim bilgisi yok (atlanacak): ${skipCount} firma\n\n` +
       `PDFler hazırlanıp sunucuya aktarılacak; sonrasında tarayıcıyı veya oturumu kapatsanız bile gönderim arka planda devam edecektir.\n\nBaşlatılsın mı?`
     );
