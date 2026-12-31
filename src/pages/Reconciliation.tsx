@@ -254,6 +254,7 @@ export const Reconciliation: React.FC = () => {
 
       setSuccessMsg(res.message || "İtiraz başarıyla çözümlendi.");
       setResolvingDisputeItem(null);
+      await db.initData(true);
       await loadData();
     } catch (e: any) {
       setErrorMsg("İtiraz çözümlenemedi: " + e.message);
@@ -813,6 +814,11 @@ export const Reconciliation: React.FC = () => {
     try {
       setIsRemindingBulk(true);
       const res = await db.remindPendingReconciliations(undefined, minDays, stage);
+      if (res?.job) {
+        setReconBulkJob(res.job);
+      } else {
+        await loadReconBulkJob();
+      }
       setSuccessMsg(res.message || 'Hatırlatma gönderim kuyruğu başlatıldı.');
     } catch (err: any) {
       setErrorMsg(err.message || 'Hatırlatma başlatılamadı.');

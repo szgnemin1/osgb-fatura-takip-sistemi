@@ -6843,50 +6843,83 @@ app.get('/api/reconciliation/data', authenticateToken, async (req, res) => {
     }
 });
 
-// Seçilen Dönem / Tarih İçin Tüm Firmaların Mutabakat Kayıtlarını Oluştur & Güncelle
+// Seçilen Dönem / Tarih İçin Tüm Firmaların Mutabakat Kayıtlarını Oluştur & Güncelle (O(Firms + Transactions))
 async function prepareReconciliationsForPeriod(period) {
     if (!db || !period) return 0;
     const cutoffTime = !isNaN(Date.parse(period)) ? new Date(period + 'T23:59:59.999Z').getTime() : null;
 
-    const firmRows = await db.all("SELECT id, data FROM firms");
-    const allTransactionsRows = await db.all("SELECT data FROM transactions");
-    const allTransactions = allTransactionsRows.map(r => {
-        try { return JSON.parse(r.data); } catch (_) { return null; }
-    }).filter(Boolean);
+    const [firmRows, allTransactionsRows, existingRows] = await Promise.all([
+        db.all("SELECT id, data FROM firms"),
+        db.all("SELECT data FROM transactions"),
+        db.all("SELECT * FROM reconciliations WHERE period = ?", [period])
+    ]);
+
+    // Hareketleri firmId'ye göre tek geçişte grupla ve topla (N × M taramasını ortadan kaldır)
+    const totalsByFirm = new Map();
+    for (const r of allTransactionsRows) {
+        let t;
+        try { t = JSON.parse(r.data); } catch (_) { continue; }
+        if (!t || !t.firmId) continue;
+        if (t.status && t.status !== 'APPROVED') continue;
+        if (cutoffTime && t.date) {
+            const transTime = new Date(t.date).getTime();
+            if (!isNaN(transTime) && transTime > cutoffTime) continue;
+        }
+        const key = String(t.firmId);
+        let acc = totalsByFirm.get(key);
+        if (!acc) {
+            acc = { billed: 0, paid: 0 };
+            totalsByFirm.set(key, acc);
+        }
+        if (t.type === 'FATURA' || t.type === 'INVOICE') {
+            acc.billed += Number(t.debt) || 0;
+        }
+        acc.paid += Number(t.credit) || 0;
+    }
+
+    const existingByFirm = new Map();
+    for (const er of existingRows) {
+        existingByFirm.set(String(er.firm_id), er);
+    }
 
     const now = new Date().toISOString();
     let upsertedCount = 0;
 
-    await db.run('BEGIN IMMEDIATE TRANSACTION');
+    let txStarted = false;
+    let delStmt = null;
+    let updStmt = null;
+    let insStmt = null;
     try {
+        await db.run('BEGIN IMMEDIATE TRANSACTION');
+        txStarted = true;
+
+        delStmt = await db.prepare("DELETE FROM reconciliations WHERE id = ?");
+        updStmt = await db.prepare(
+            `UPDATE reconciliations
+             SET balance = ?, total_billed = ?, total_paid = ?, phone = ?, email = ?, updated_at = ?
+             WHERE id = ?`
+        );
+        insStmt = await db.prepare(
+            `INSERT INTO reconciliations (
+                id, firm_id, period, balance, total_billed, total_paid, status, phone, email, token, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING_SEND', ?, ?, ?, ?, ?)`
+        );
+
         for (const fRow of firmRows) {
             let firm = {};
             try { firm = JSON.parse(fRow.data); } catch (_) {}
-            const firmId = fRow.id;
-
-            const firmTrans = allTransactions.filter(t => {
-                if (String(t.firmId) !== String(firmId)) return false;
-                if (t.status && t.status !== 'APPROVED') return false;
-                if (cutoffTime && t.date) {
-                    const transTime = new Date(t.date).getTime();
-                    if (!isNaN(transTime) && transTime > cutoffTime) return false;
-                }
-                return true;
-            });
-
-            const totalBilled = firmTrans.filter(t => t.type === 'FATURA' || t.type === 'INVOICE').reduce((s, t) => s + (Number(t.debt) || 0), 0);
-            const totalPaid = firmTrans.reduce((s, t) => s + (Number(t.credit) || 0), 0);
+            const firmId = String(fRow.id);
+            const acc = totalsByFirm.get(firmId) || { billed: 0, paid: 0 };
+            const totalBilled = acc.billed;
+            const totalPaid = acc.paid;
             const balance = totalBilled - totalPaid;
 
-            const existing = await db.get(
-                "SELECT * FROM reconciliations WHERE firm_id = ? AND period = ?",
-                [firmId, period]
-            );
+            const existing = existingByFirm.get(firmId);
 
             // SADECE BORÇLU FİRMALAR (balance > 0.01 TL): Borcu olmayanlara mutabakat hazırlanmaz ve gönderilmez
             if (balance <= 0.01) {
                 if (existing && (existing.status === 'PENDING_SEND' || existing.status === 'DRAFT')) {
-                    await db.run("DELETE FROM reconciliations WHERE id = ?", [existing.id]);
+                    await delStmt.run([existing.id]);
                 }
                 continue;
             }
@@ -6896,31 +6929,105 @@ async function prepareReconciliationsForPeriod(period) {
 
             if (existing) {
                 if (existing.status !== 'APPROVED' && existing.status !== 'DISPUTED') {
-                    await db.run(
-                        `UPDATE reconciliations 
-                         SET balance = ?, total_billed = ?, total_paid = ?, phone = ?, email = ?, updated_at = ?
-                         WHERE id = ?`,
-                        [balance, totalBilled, totalPaid, phone, email, now, existing.id]
-                    );
+                    await updStmt.run([balance, totalBilled, totalPaid, phone, email, now, existing.id]);
                 }
             } else {
                 const recId = 'rec_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
                 const token = crypto.randomBytes(16).toString('hex');
-                await db.run(
-                    `INSERT INTO reconciliations (
-                        id, firm_id, period, balance, total_billed, total_paid, status, phone, email, token, created_at, updated_at
-                     ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING_SEND', ?, ?, ?, ?, ?)`,
-                    [recId, firmId, period, balance, totalBilled, totalPaid, phone, email, token, now, now]
-                );
+                await insStmt.run([recId, firmId, period, balance, totalBilled, totalPaid, phone, email, token, now, now]);
             }
             upsertedCount++;
         }
+
+        await delStmt.finalize(); delStmt = null;
+        await updStmt.finalize(); updStmt = null;
+        await insStmt.finalize(); insStmt = null;
         await db.run('COMMIT');
+        txStarted = false;
         return upsertedCount;
     } catch (e) {
-        try { await db.run('ROLLBACK'); } catch (_) {}
+        if (delStmt) { try { await delStmt.finalize(); } catch (_) {} }
+        if (updStmt) { try { await updStmt.finalize(); } catch (_) {} }
+        if (insStmt) { try { await insStmt.finalize(); } catch (_) {} }
+        if (txStarted) { try { await db.run('ROLLBACK'); } catch (_) {} }
         throw e;
     }
+}
+
+// Ortak Atomik Cari Mutabakat Arka Plan Kuyruğu Oluşturucu (Anti-Ban işçisine bağlı)
+async function enqueueReconciliationBulkJob({ title, period, stage = 'INITIAL', recs = [] }) {
+    if (!db || !Array.isArray(recs) || recs.length === 0) {
+        return { jobId: null, job: null, eligibleCount: 0 };
+    }
+
+    const firmRows = await db.all("SELECT id, data FROM firms");
+    const firmMap = new Map();
+    for (const r of firmRows) {
+        try { firmMap.set(String(r.id), JSON.parse(r.data)); } catch (_) {}
+    }
+
+    const eligibleRecs = [];
+    for (const r of recs) {
+        if ((Number(r.balance) || 0) <= 0.01) continue;
+        const firm = firmMap.get(String(r.firm_id));
+        const rawPhone = r.phone || firm?.phone || '';
+        const rawEmail = String(r.email || firm?.email || '').trim();
+        const hasPhone = Boolean(formatPhoneForWhatsApp(rawPhone));
+        const hasEmail = rawEmail.includes('@');
+        if (hasPhone || hasEmail) {
+            eligibleRecs.push({
+                ...r,
+                _firmName: firm?.name || r.firm_name || r.firm_id,
+                _channel: hasPhone && hasEmail ? 'both' : (hasPhone ? 'whatsapp' : 'email'),
+                _phone: rawPhone,
+                _email: rawEmail
+            });
+        }
+    }
+
+    if (eligibleRecs.length === 0) {
+        return { jobId: null, job: null, eligibleCount: 0 };
+    }
+
+    const jobId = `rc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const stageLabel = stage === 'REMINDER_1' ? '1. Hatırlatma' : (stage === 'REMINDER_2' ? '2. Hatırlatma' : (stage === 'FINAL_NOTICE' ? 'Son Uyarı' : 'İlk Gönderim'));
+    const safeTitle = title || `Toplu Mutabakat (${period || ''} • ${stageLabel})`;
+
+    let txStarted = false;
+    let insItemStmt = null;
+    try {
+        await db.run('BEGIN IMMEDIATE TRANSACTION');
+        txStarted = true;
+
+        await db.run(
+            "INSERT INTO bulk_send_jobs (id, kind, title, status, period, stage, total_count, sent_count, failed_count, current_label) VALUES (?, 'RECONCILIATION', ?, 'RUNNING', ?, ?, ?, 0, 0, 'Başlatılıyor...')",
+            [jobId, safeTitle, period || null, stage, eligibleRecs.length]
+        );
+
+        insItemStmt = await db.prepare(
+            `INSERT INTO bulk_send_job_items
+             (job_id, firm_id, firm_name, rec_id, channel, phone, email, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')`
+        );
+        for (const rec of eligibleRecs) {
+            await insItemStmt.run([jobId, rec.firm_id, rec._firmName, String(rec.id), rec._channel, rec._phone, rec._email]);
+        }
+
+        await insItemStmt.finalize();
+        insItemStmt = null;
+        await db.run('COMMIT');
+        txStarted = false;
+    } catch (e) {
+        if (insItemStmt) { try { await insItemStmt.finalize(); } catch (_) {} }
+        if (txStarted) { try { await db.run('ROLLBACK'); } catch (_) {} }
+        throw e;
+    }
+
+    const job = await getBulkJobWithCounts(jobId);
+    processBulkSendJob(jobId).catch(err => console.error('[Toplu Mutabakat] Arka plan hatası:', err));
+    io.emit('bulk_job_progress', { job });
+
+    return { jobId, job, eligibleCount: eligibleRecs.length };
 }
 
 // Mutabakat Listesini Tarihe/Döneme Göre Hesapla & Veritabanına Yaz
@@ -6963,14 +7070,19 @@ app.post('/api/reconciliation/update-contact', authenticateToken, requireAdmin, 
             } catch (_) {}
         }
 
+        io.emit('db_updated');
         res.json({ success: true, message: 'İletişim bilgileri başarıyla güncellendi.' });
     } catch (e) {
         res.status(500).json({ error: 'İletişim bilgileri güncellenemedi: ' + e.message });
     }
 });
 
-// Toplu Firma İletişim Bilgilerini Güncelle (Telefon ve E-Posta)
+// Toplu Firma İletişim Bilgilerini Güncelle (Atomik Tek Transaction)
 app.post('/api/reconciliation/bulk-update-contacts', authenticateToken, async (req, res) => {
+    let txStarted = false;
+    let updRecStmt = null;
+    let selFirmStmt = null;
+    let updFirmStmt = null;
     try {
         if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
         const { updates } = req.body;
@@ -6979,31 +7091,46 @@ app.post('/api/reconciliation/bulk-update-contacts', authenticateToken, async (r
         }
 
         let updatedCount = 0;
+        await db.run('BEGIN IMMEDIATE TRANSACTION');
+        txStarted = true;
+
+        updRecStmt = await db.prepare("UPDATE reconciliations SET phone = ?, email = ? WHERE firm_id = ?");
+        selFirmStmt = await db.prepare("SELECT data FROM firms WHERE id = ?");
+        updFirmStmt = await db.prepare("UPDATE firms SET data = ? WHERE id = ?");
+
         for (const item of updates) {
             if (!item || !item.firmId) continue;
+            const firmId = String(item.firmId).trim();
             const cleanPhone = String(item.phone || '').trim();
             const cleanEmail = String(item.email || '').trim();
 
-            await db.run(
-                "UPDATE reconciliations SET phone = ?, email = ? WHERE firm_id = ?",
-                [cleanPhone, cleanEmail, item.firmId]
-            );
+            await updRecStmt.run([cleanPhone, cleanEmail, firmId]);
 
-            const firmRow = await db.get("SELECT data FROM firms WHERE id = ?", [item.firmId]);
+            const firmRow = await selFirmStmt.get([firmId]);
             if (firmRow) {
                 try {
                     const fData = JSON.parse(firmRow.data);
                     fData.phone = cleanPhone;
                     fData.email = cleanEmail;
-                    await db.run("UPDATE firms SET data = ? WHERE id = ?", [JSON.stringify(fData), item.firmId]);
+                    await updFirmStmt.run([JSON.stringify(fData), firmId]);
                     updatedCount++;
                 } catch (_) {}
             }
         }
 
+        await updRecStmt.finalize(); updRecStmt = null;
+        await selFirmStmt.finalize(); selFirmStmt = null;
+        await updFirmStmt.finalize(); updFirmStmt = null;
+        await db.run('COMMIT');
+        txStarted = false;
+
         io.emit('db_updated');
         res.json({ success: true, updatedCount, message: `${updatedCount} firmanın iletişim bilgileri güncellendi.` });
     } catch (e) {
+        if (updRecStmt) { try { await updRecStmt.finalize(); } catch (_) {} }
+        if (selFirmStmt) { try { await selFirmStmt.finalize(); } catch (_) {} }
+        if (updFirmStmt) { try { await updFirmStmt.finalize(); } catch (_) {} }
+        if (txStarted) { try { await db.run('ROLLBACK'); } catch (_) {} }
         console.error('Toplu iletişim güncelleme hatası:', e);
         res.status(500).json({ error: 'Toplu iletişim bilgileri güncellenemedi: ' + e.message });
     }
@@ -8078,6 +8205,7 @@ app.post('/api/reconciliation/update-phone', authenticateToken, requireAdmin, as
             } catch (_) {}
         }
 
+        io.emit('db_updated');
         res.json({ success: true });
     } catch (e) {
         res.status(500).json({ error: 'Telefon güncellenemedi: ' + e.message });
@@ -8156,7 +8284,7 @@ app.post('/api/reconciliation/send-batch', authenticateToken, async (req, res) =
         const recs = await db.all(query, params);
 
         const explicitSelection = Array.isArray(firmIds) && firmIds.length > 0;
-        const eligibleRecs = [];
+        const candidateRecs = [];
         let skippedAlreadySent = 0;
         for (const r of recs) {
             if ((Number(r.balance) || 0) <= 0.01) continue;
@@ -8172,21 +8300,16 @@ app.post('/api/reconciliation/send-batch', authenticateToken, async (req, res) =
                     continue;
                 }
             }
-            const firm = await getFirmById(r.firm_id);
-            const hasPhone = Boolean(formatPhoneForWhatsApp(r.phone || firm?.phone));
-            const hasEmail = Boolean((r.email || firm?.email || '').trim().includes('@'));
-            if (hasPhone || hasEmail) {
-                eligibleRecs.push({
-                    ...r,
-                    _firmName: firm?.name || r.firm_name || r.firm_id,
-                    _channel: hasPhone && hasEmail ? 'both' : (hasPhone ? 'whatsapp' : 'email'),
-                    _phone: r.phone || firm?.phone || '',
-                    _email: r.email || firm?.email || ''
-                });
-            }
+            candidateRecs.push(r);
         }
 
-        if (eligibleRecs.length === 0) {
+        const { jobId, job, eligibleCount } = await enqueueReconciliationBulkJob({
+            period,
+            stage,
+            recs: candidateRecs
+        });
+
+        if (eligibleCount === 0) {
             return res.status(400).json({
                 error: skippedAlreadySent > 0
                     ? `Gönderilecek yeni firma kalmadı (${skippedAlreadySent} firmaya daha önce gönderilmiş / yanıt alınmış).`
@@ -8194,32 +8317,13 @@ app.post('/api/reconciliation/send-batch', authenticateToken, async (req, res) =
             });
         }
 
-        const jobId = `rc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const stageLabel = stage === 'REMINDER_1' ? '1. Hatırlatma' : (stage === 'REMINDER_2' ? '2. Hatırlatma' : (stage === 'FINAL_NOTICE' ? 'Son Uyarı' : 'İlk Gönderim'));
-        await db.run(
-            "INSERT INTO bulk_send_jobs (id, kind, title, status, period, stage, total_count, sent_count, failed_count, current_label) VALUES (?, 'RECONCILIATION', ?, 'RUNNING', ?, ?, ?, 0, 0, 'Başlatılıyor...')",
-            [jobId, `Toplu Mutabakat (${period} • ${stageLabel})`, period, stage, eligibleRecs.length]
-        );
-
-        for (const rec of eligibleRecs) {
-            await db.run(
-                `INSERT INTO bulk_send_job_items
-                 (job_id, firm_id, firm_name, rec_id, channel, phone, email, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
-                [jobId, rec.firm_id, rec._firmName, String(rec.id), rec._channel, rec._phone, rec._email]
-            );
-        }
-
-        const job = await getBulkJobWithCounts(jobId);
-        processBulkSendJob(jobId).catch(err => console.error('[Toplu Mutabakat] Arka plan hatası:', err));
-
         res.json({
             success: true,
-            total: eligibleRecs.length,
+            total: eligibleCount,
             skippedAlreadySent,
             jobId,
             job,
-            message: `${eligibleRecs.length} firmaya arka plan mutabakat gönderimi başlatıldı.${skippedAlreadySent > 0 ? ` (${skippedAlreadySent} daha önce gönderilmiş firma atlandı)` : ''} Tarayıcıyı kapatsanız da gönderim devam eder.`
+            message: `${eligibleCount} firmaya arka plan mutabakat gönderimi başlatıldı.${skippedAlreadySent > 0 ? ` (${skippedAlreadySent} daha önce gönderilmiş firma atlandı)` : ''} Tarayıcıyı kapatsanız da gönderim devam eder.`
         });
     } catch (e) {
         console.error('Toplu gönderim başlatma hatası:', e);
@@ -8227,12 +8331,32 @@ app.post('/api/reconciliation/send-batch', authenticateToken, async (req, res) =
     }
 });
 
-// Durumu Sıfırla
+// Durumu Tamamen Sıfırla (Sıfırlanan firma tekrar toplu gönderime dahil edilebilir)
 app.post('/api/reconciliation/reset/:id', authenticateToken, requireAdmin, async (req, res) => {
     try {
         if (!db) return res.status(500).json({ error: 'Veritabanı hazır değil.' });
         const { id } = req.params;
-        await db.run("UPDATE reconciliations SET status = 'PENDING_SEND', response_at = NULL, response_status = NULL, response_note = NULL WHERE id = ?", [id]);
+        const now = new Date().toISOString();
+        await db.run(
+            `UPDATE reconciliations
+             SET status = 'PENDING_SEND',
+                 sent_at = NULL,
+                 sent_channels = NULL,
+                 response_at = NULL,
+                 response_status = NULL,
+                 response_balance = NULL,
+                 response_note = NULL,
+                 responder_name = NULL,
+                 responder_title = NULL,
+                 dispute_file_path = NULL,
+                 dispute_file_name = NULL,
+                 reminder_stage = 'INITIAL',
+                 reminder_count = 0,
+                 updated_at = ?
+             WHERE id = ?`,
+            [now, id]
+        );
+        io.emit('db_updated');
         res.json({ success: true });
     } catch (e) {
         res.status(500).json({ error: 'Durum sıfırlanamadı: ' + e.message });
@@ -8296,41 +8420,51 @@ app.post('/api/reconciliation/resolve-dispute', authenticateToken, requireAdmin,
             const oldBalance = Number(rec.balance) || 0;
             const diff = oldBalance - targetBalance; // Pozitif ise bizdeki borç fazlaydı (müşteriye tahsilat/alacak girilmeli)
 
-            // Otomatik Düzeltme Hareketi İşleme: Carideki bakiyeyi de eşitlemek için transactions tablosuna kayıt atılır
-            if (createAdjustmentTransaction && Math.abs(diff) >= 0.01) {
-                const trId = 'adj_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
-                const isClientDebtLower = diff > 0; // Müşteri daha az borçlu olduğunu iddia ediyor ve haklı -> Müşteri Alacaklandırılır (Tahsilat/Dekont)
-                
-                const transactionData = {
-                    id: trId,
-                    firmId: rec.firm_id,
-                    date: now.slice(0, 10),
-                    type: isClientDebtLower ? 'TAHSİLAT' : 'FATURA',
-                    category: 'Mutabakat Düzeltmesi',
-                    description: `Mutabakat Bakiye Düzeltme Kaydı (${formatPeriodDisplay(rec.period)}) - ${resolutionNote ? resolutionNote.trim() : 'Müşteri itirazı haklı bulundu ve bakiye eşitlendi'}`,
-                    debt: isClientDebtLower ? 0 : Math.abs(diff),
-                    credit: isClientDebtLower ? Math.abs(diff) : 0,
-                    month: new Date().getMonth() + 1,
-                    year: new Date().getFullYear(),
-                    status: 'APPROVED',
-                    createdAt: now
-                };
-
-                await db.run(
-                    'INSERT OR REPLACE INTO transactions (id, data) VALUES (?, ?)',
-                    [trId, JSON.stringify(transactionData)]
-                );
-            }
-
             const noteSuffix = `\n[Çözüm: ${adminUser} - Müşteri Beyanı (${targetBalance.toLocaleString('tr-TR', { minimumFractionDigits: 2 })} TL) Kabul Edildi${createAdjustmentTransaction ? ' (Düzeltme Kaydı Eklendi)' : ''}${resolutionNote ? ' | Not: ' + resolutionNote.trim() : ''}]`;
             const updatedNote = (rec.response_note ? rec.response_note : '') + noteSuffix;
 
-            await db.run(
-                `UPDATE reconciliations 
-                 SET balance = ?, status = 'APPROVED', response_status = 'MUTABIK', response_note = ?, updated_at = ? 
-                 WHERE id = ?`,
-                [targetBalance, updatedNote, now, id]
-            );
+            // Düzeltme hareketi ve mutabakat güncellemesi tek atomik transaction içinde yapılır
+            let txStarted = false;
+            try {
+                await db.run('BEGIN IMMEDIATE TRANSACTION');
+                txStarted = true;
+
+                if (createAdjustmentTransaction && Math.abs(diff) >= 0.01) {
+                    const trId = 'adj_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
+                    const isClientDebtLower = diff > 0;
+                    const transactionData = {
+                        id: trId,
+                        firmId: rec.firm_id,
+                        date: now.slice(0, 10),
+                        type: isClientDebtLower ? 'TAHSİLAT' : 'FATURA',
+                        category: 'Mutabakat Düzeltmesi',
+                        description: `Mutabakat Bakiye Düzeltme Kaydı (${formatPeriodDisplay(rec.period)}) - ${resolutionNote ? resolutionNote.trim() : 'Müşteri itirazı haklı bulundu ve bakiye eşitlendi'}`,
+                        debt: isClientDebtLower ? 0 : Math.abs(diff),
+                        credit: isClientDebtLower ? Math.abs(diff) : 0,
+                        month: new Date().getMonth() + 1,
+                        year: new Date().getFullYear(),
+                        status: 'APPROVED',
+                        createdAt: now
+                    };
+                    await db.run(
+                        'INSERT OR REPLACE INTO transactions (id, firmId, data) VALUES (?, ?, ?)',
+                        [trId, rec.firm_id, JSON.stringify(transactionData)]
+                    );
+                }
+
+                await db.run(
+                    `UPDATE reconciliations
+                     SET balance = ?, status = 'APPROVED', response_status = 'MUTABIK', response_note = ?, updated_at = ?
+                     WHERE id = ?`,
+                    [targetBalance, updatedNote, now, id]
+                );
+
+                await db.run('COMMIT');
+                txStarted = false;
+            } catch (txErr) {
+                if (txStarted) { try { await db.run('ROLLBACK'); } catch (_) {} }
+                throw txErr;
+            }
 
             await logAuditEvent(req, 'RECONCILIATION_DISPUTE_RESOLVED', {
                 reconciliationId: id,
@@ -8794,69 +8928,60 @@ async function runReconciliationAutopilot(forceCheck = false) {
                 continue;
             }
 
-            // 2. OTOMATİK HAZIRLIK VE GÖNDERİM
+            // 2. OTOMATİK HAZIRLIK VE ANTİ-BAN KUYRUĞUNA AKTARIM
             // Dönemin bakiyelerini otomatik hesapla/hazırla
             await prepareReconciliationsForPeriod(quarter.cutoffDate);
 
-            let sentCount = 0;
-            const errors = [];
-
+            let candidateList = [];
             if (stage.stage === 'INITIAL') {
-                const pendingSendList = await db.all(
-                    `SELECT r.* FROM reconciliations r 
+                candidateList = await db.all(
+                    `SELECT r.* FROM reconciliations r
                      WHERE r.period = ? AND r.balance > 0.01 AND (r.status IN ('PENDING_SEND', 'DRAFT') OR r.sent_at IS NULL)`,
                     [quarter.cutoffDate]
                 );
-
-                for (const rec of pendingSendList) {
-                    try {
-                        const firm = await getFirmById(rec.firm_id);
-                        const hasPhone = Boolean(formatPhoneForWhatsApp(rec.phone || firm?.phone));
-                        const hasEmail = Boolean((rec.email || firm?.email || '').trim().includes('@'));
-                        if (hasPhone || hasEmail) {
-                            await dispatchReconciliationItem(rec, null, 'INITIAL');
-                            sentCount++;
-                            await new Promise(r => setTimeout(r, 500));
-                        }
-                    } catch (err) {
-                        errors.push(`${rec.id}: ${err.message}`);
-                    }
-                }
             } else {
-                const pendingReplyList = await db.all(
-                    `SELECT r.* FROM reconciliations r 
+                candidateList = await db.all(
+                    `SELECT r.* FROM reconciliations r
                      WHERE r.period = ? AND r.balance > 0.01 AND r.status = 'SENT' AND r.response_status IS NULL`,
                     [quarter.cutoffDate]
                 );
-
-                for (const rec of pendingReplyList) {
-                    try {
-                        await dispatchReconciliationItem(rec, null, stage.stage);
-                        sentCount++;
-                        await new Promise(r => setTimeout(r, 500));
-                    } catch (err) {
-                        errors.push(`${rec.id}: ${err.message}`);
-                    }
-                }
             }
+
+            const { jobId, eligibleCount } = await enqueueReconciliationBulkJob({
+                title: `Otopilot: ${quarter.quarterName} • ${stage.name}`,
+                period: quarter.cutoffDate,
+                stage: stage.stage,
+                recs: candidateList
+            });
 
             const nowIso = new Date().toISOString();
             await db.run(
-                `INSERT OR REPLACE INTO reconciliation_automation_logs 
-                 (trigger_key, period, stage, stage_name, target_date, executed_at, status, sent_count, details) 
+                `INSERT OR REPLACE INTO reconciliation_automation_logs
+                 (trigger_key, period, stage, stage_name, target_date, executed_at, status, sent_count, details)
                  VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?)`,
-                [triggerKey, quarter.cutoffDate, stage.stage, stage.name, stage.adjustedDate, nowIso, sentCount, errors.length > 0 ? `Hatalar: ${errors.slice(0, 5).join('; ')}` : 'Başarıyla tamamlandı.']
+                [
+                    triggerKey,
+                    quarter.cutoffDate,
+                    stage.stage,
+                    stage.name,
+                    stage.adjustedDate,
+                    nowIso,
+                    eligibleCount,
+                    eligibleCount > 0
+                        ? `Anti-Ban korumalı arka plan kuyruğuna alındı (jobId: ${jobId}).`
+                        : 'Gönderilecek uygun firma bulunamadı.'
+                ]
             );
 
             await logAuditEvent(null, 'RECONCILIATION_AUTOPILOT_TRIGGERED', {
                 triggerKey,
                 period: quarter.cutoffDate,
                 stage: stage.stage,
-                sentCount,
-                errorsCount: errors.length
+                queuedCount: eligibleCount,
+                jobId
             }, 'SUCCESS', 'SYSTEM_AUTOPILOT');
 
-            results.push({ triggerKey, status: 'SUCCESS', sentCount, errorsCount: errors.length });
+            results.push({ triggerKey, status: 'SUCCESS', queuedCount: eligibleCount, jobId });
         }
 
         return { success: true, today: todayStr, results };
@@ -9107,61 +9232,33 @@ app.post('/api/reconciliation/remind-pending', authenticateToken, requireAdmin, 
         const recs = await db.all(query, params);
 
         const nowMs = Date.now();
-        const eligibleRecs = [];
+        const candidateRecs = [];
         for (const r of recs) {
             if (minDays > 0 && r.sent_at) {
                 const days = Math.floor((nowMs - new Date(r.sent_at).getTime()) / (1000 * 60 * 60 * 24));
                 if (days < minDays) continue;
             }
-            const firm = await getFirmById(r.firm_id);
-            const hasPhone = Boolean(formatPhoneForWhatsApp(r.phone || firm?.phone));
-            const hasEmail = Boolean((r.email || firm?.email || '').trim().includes('@'));
-            if (hasPhone || hasEmail) {
-                eligibleRecs.push({ ...r, _hasPhone: hasPhone, _hasEmail: hasEmail });
-            }
+            candidateRecs.push(r);
         }
 
-        if (eligibleRecs.length === 0) {
+        const stageLabel = stage === 'REMINDER_1' ? '1. Hatırlatma' : (stage === 'REMINDER_2' ? '2. Hatırlatma' : (stage === 'FINAL_NOTICE' ? 'Son Uyarı' : 'Hatırlatma'));
+        const { jobId, job, eligibleCount } = await enqueueReconciliationBulkJob({
+            title: `Bekleyen Mutabakat ${stageLabel} (${candidateRecs.length} aday)`,
+            period: candidateRecs[0]?.period || null,
+            stage,
+            recs: candidateRecs
+        });
+
+        if (eligibleCount === 0) {
             return res.status(400).json({ error: 'Hatırlatma gönderilecek uygun firma bulunamadı (Telefon/E-posta eksik veya bekleme süresi şartı sağlanmıyor).' });
         }
 
-        // Arka planda sıra ile hatırlat
-        (async () => {
-            console.log(`[Mutabakat Hatırlatma] ${eligibleRecs.length} firmaya hatırlatma süreci başlatıldı.`);
-            let sentCount = 0;
-
-            for (const rec of eligibleRecs) {
-                try {
-                    const firm = await getFirmById(rec.firm_id);
-                    if (!firm) continue;
-
-                    const result = await dispatchReconciliationItem(rec, req, stage);
-                    sentCount++;
-
-                    io.emit('reconciliation_progress', {
-                        current: sentCount,
-                        total: eligibleRecs.length,
-                        firmName: firm.name,
-                        channel: result.sentChannels,
-                        status: 'SUCCESS'
-                    });
-
-                    // Anti-Spam Gecikmesi: WhatsApp için 3-5 sn, E-posta için 1 sn
-                    const isWa = result.sentChannels === 'WHATSAPP' || result.sentChannels === 'BOTH';
-                    const delayMs = isWa ? (Math.floor(Math.random() * 2000) + 3000) : 1000;
-                    await new Promise(r => setTimeout(r, delayMs));
-
-                } catch (sendErr) {
-                    console.error(`[Mutabakat Hatırlatma] Firma ${rec.firm_id} gönderilemedi:`, sendErr.message);
-                }
-            }
-            console.log(`[Mutabakat Hatırlatma] Tamamlandı. ${sentCount} firmaya hatırlatma yapıldı.`);
-        })().catch(err => console.error('[Mutabakat Hatırlatma] Arka plan hatası:', err));
-
         res.json({
             success: true,
-            totalEligible: eligibleRecs.length,
-            message: `${eligibleRecs.length} onay bekleyen firmaya hatırlatma gönderim kuyruğu başlatıldı.`
+            totalEligible: eligibleCount,
+            jobId,
+            job,
+            message: `${eligibleCount} onay bekleyen firma Anti-Ban korumalı arka plan kuyruğuna alındı. Tarayıcıyı kapatsanız da devam eder.`
         });
     } catch (e) {
         console.error('Toplu hatırlatma hatası:', e);
