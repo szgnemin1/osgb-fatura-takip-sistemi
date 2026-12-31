@@ -131,7 +131,7 @@ app.use(helmet({
 // Genel API Hız Sınırlaması (DDoS & Flood Koruması)
 const apiLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 240,
+    max: 600,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Çok fazla istek yapıldı. Sistem güvenliği için lütfen 1 dakika bekleyip tekrar deneyiniz.' }
@@ -2206,6 +2206,128 @@ app.post('/api/firms/upsert', authenticateToken, async (req, res) => {
     } catch (e) {
         console.error('Firma kaydetme hatası:', e);
         res.status(500).json({ error: 'Firma kaydedilemedi: ' + e.message });
+    }
+});
+
+// 3.2.1b API: Toplu Firma Teklif Taslak Kaydetme / Onaylama (Atomik Tek Transaction)
+app.post('/api/firms/bulk-quotes', authenticateToken, async (req, res) => {
+    const mode = req.body?.mode;
+    const items = req.body?.items;
+
+    if (mode !== 'save' && mode !== 'approve') {
+        return res.status(400).json({ error: 'Geçersiz işlem modu. "save" veya "approve" olmalıdır.' });
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ error: 'Güncellenecek teklif listesi boş olamaz.' });
+    }
+
+    const numericNorm = (v) => (v === '' || v === undefined || v === null) ? 0 : Number(v);
+    const isSafeMoney = (v) => Number.isFinite(v) && v >= 0 && v <= 100000000;
+    const isSafeCount = (v) => Number.isFinite(v) && v >= 0 && v <= 100000;
+
+    let txStarted = false;
+    let selectStmt = null;
+    let upsertStmt = null;
+    const updatedFirms = [];
+    let skippedCount = 0;
+
+    try {
+        await db.run('BEGIN IMMEDIATE TRANSACTION');
+        txStarted = true;
+
+        selectStmt = await db.prepare('SELECT data FROM firms WHERE id = ?');
+        upsertStmt = await db.prepare('INSERT OR REPLACE INTO firms (id, data) VALUES (?, ?)');
+
+        for (const item of items) {
+            const firmId = item && item.firmId ? String(item.firmId).trim() : '';
+            if (!firmId) {
+                skippedCount++;
+                continue;
+            }
+
+            const row = await selectStmt.get(firmId);
+            if (!row || !row.data) {
+                skippedCount++;
+                continue;
+            }
+
+            let existing;
+            try {
+                existing = JSON.parse(row.data);
+            } catch {
+                skippedCount++;
+                continue;
+            }
+
+            const proposedBasePersonLimit = numericNorm(item.proposedBasePersonLimit);
+            const proposedBaseFee = numericNorm(item.proposedBaseFee);
+            const proposedExtraPersonFee = numericNorm(item.proposedExtraPersonFee);
+
+            if (
+                !isSafeCount(proposedBasePersonLimit) ||
+                !isSafeMoney(proposedBaseFee) ||
+                !isSafeMoney(proposedExtraPersonFee)
+            ) {
+                await selectStmt.finalize();
+                selectStmt = null;
+                await upsertStmt.finalize();
+                upsertStmt = null;
+                await db.run('ROLLBACK');
+                txStarted = false;
+                return res.status(400).json({
+                    error: `Geçersiz teklif tutarı veya kişi limiti: ${existing.name || firmId}`
+                });
+            }
+
+            const updatedFirm = {
+                ...existing,
+                proposedBasePersonLimit,
+                proposedBaseFee,
+                proposedExtraPersonFee,
+                ...(mode === 'save'
+                    ? {
+                        quoteStatus: (!existing.quoteStatus || existing.quoteStatus === 'BEKLIYOR')
+                            ? 'ONAYDA'
+                            : existing.quoteStatus
+                    }
+                    : {
+                        quoteStatus: 'ONAYLANDI',
+                        basePersonLimit: proposedBasePersonLimit,
+                        baseFee: proposedBaseFee,
+                        extraPersonFee: proposedExtraPersonFee
+                    })
+            };
+
+            await upsertStmt.run(firmId, JSON.stringify(updatedFirm));
+            updatedFirms.push(updatedFirm);
+        }
+
+        await selectStmt.finalize();
+        selectStmt = null;
+        await upsertStmt.finalize();
+        upsertStmt = null;
+        await db.run('COMMIT');
+        txStarted = false;
+
+        io.emit('db_updated');
+        res.json({
+            success: true,
+            updatedCount: updatedFirms.length,
+            skippedCount,
+            firms: updatedFirms
+        });
+    } catch (e) {
+        if (selectStmt) {
+            try { await selectStmt.finalize(); } catch (_) {}
+        }
+        if (upsertStmt) {
+            try { await upsertStmt.finalize(); } catch (_) {}
+        }
+        if (txStarted) {
+            try { await db.run('ROLLBACK'); } catch (_) {}
+        }
+        console.error('Toplu teklif kaydetme hatası:', e);
+        res.status(500).json({ error: 'Toplu teklif kaydedilemedi: ' + e.message });
     }
 });
 

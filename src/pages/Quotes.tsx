@@ -375,6 +375,50 @@ const Quotes = () => {
     if (clearDraft) removeQuoteDraft(savedFirm.id);
   };
 
+  // Birden fazla firmayı tek state ve tek localStorage yazımıyla güncelle
+  const patchManyFirmsInState = (savedFirms: Firm[], syncCurrentPrices = false, clearDraft = true) => {
+    if (!savedFirms || savedFirms.length === 0) return;
+    const savedMap = new Map<string, Firm>();
+    savedFirms.forEach(f => savedMap.set(f.id, f));
+
+    setFirms(prev => prev.map(f => savedMap.get(f.id) || f));
+    setQuotes(prev => {
+      const next = { ...prev };
+      savedFirms.forEach(savedFirm => {
+        const cur = next[savedFirm.id];
+        if (!cur) return;
+        next[savedFirm.id] = {
+          ...cur,
+          firmName: savedFirm.name,
+          currentModel: savedFirm.pricingModel,
+          ...(syncCurrentPrices
+            ? {
+                currentBasePersonLimit: savedFirm.basePersonLimit || 0,
+                currentBaseFee: savedFirm.baseFee || 0,
+                currentExtraPersonFee: savedFirm.extraPersonFee || 0,
+                newBasePersonLimit: savedFirm.basePersonLimit || 0,
+                newBaseFee: savedFirm.baseFee || 0,
+                newExtraPersonFee: savedFirm.extraPersonFee || 0,
+              }
+            : {}),
+        };
+      });
+      return next;
+    });
+
+    if (clearDraft) {
+      const drafts = readQuoteDrafts();
+      let changed = false;
+      savedFirms.forEach(f => {
+        if (drafts[f.id]) {
+          delete drafts[f.id];
+          changed = true;
+        }
+      });
+      if (changed) writeQuoteDrafts(drafts);
+    }
+  };
+
   const handleNewValueChange = (firmId: string, field: keyof QuoteDraftValues, value: string) => {
     const parsed = value === '' ? 0 : parseFloat(value);
     const numVal = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
@@ -819,6 +863,12 @@ const Quotes = () => {
     bulkCancelRef.current = false;
     setBulkProgress({ mode: 'zip', current: 0, total: targets.length, label: 'Başlatılıyor...' });
     const files: { name: string; data: Uint8Array }[] = [];
+    const savedPayloads: Array<{
+      firmId: string;
+      proposedBasePersonLimit: number;
+      proposedBaseFee: number;
+      proposedExtraPersonFee: number;
+    }> = [];
     const usedNames = new Map<string, number>();
     let failedCount = 0;
 
@@ -837,15 +887,12 @@ const Quotes = () => {
           const buf = new Uint8Array(doc.output('arraybuffer'));
           files.push({ name: uniqueName, data: buf });
 
-          const updatedFirm: Firm = {
-            ...firm,
-            quoteStatus: firm.quoteStatus === 'ONAYLANDI' ? 'ONAYLANDI' : 'ONAYDA',
+          savedPayloads.push({
+            firmId: firm.id,
             proposedBasePersonLimit: quote.newBasePersonLimit,
             proposedBaseFee: quote.newBaseFee,
             proposedExtraPersonFee: quote.newExtraPersonFee,
-          };
-          const saved = await db.updateFirm(updatedFirm);
-          patchSingleFirmInState(saved, false, true);
+          });
         } catch (err) {
           console.error(`ZIP oluşturma hatası (${firm.name}):`, err);
           failedCount++;
@@ -855,6 +902,18 @@ const Quotes = () => {
       if (files.length === 0) {
         showToast('error', 'Hiçbir PDF oluşturulamadı.');
         return;
+      }
+
+      let saveError: string | null = null;
+      if (savedPayloads.length > 0) {
+        try {
+          setBulkProgress({ mode: 'zip', current: targets.length, total: targets.length, label: 'Teklifler sunucuya kaydediliyor...' });
+          const res = await db.bulkUpdateFirmQuotes('save', savedPayloads);
+          patchManyFirmsInState(res.firms, false, true);
+        } catch (err: any) {
+          saveError = err?.message || 'Sunucuya kaydedilemedi';
+          console.error('Toplu ZIP teklif kayıt hatası:', err);
+        }
       }
 
       const zipBlob = createZipBlob(files);
@@ -868,8 +927,8 @@ const Quotes = () => {
       setTimeout(() => URL.revokeObjectURL(url), 5000);
 
       showToast(
-        'success',
-        `${files.length} firmanın PDF'i tek ZIP olarak indirildi${failedCount ? ` (${failedCount} hata)` : ''}${bulkCancelRef.current ? ' (iptal edildi)' : ''}.`
+        saveError ? 'info' : 'success',
+        `${files.length} firmanın PDF'i tek ZIP olarak indirildi${failedCount ? ` (${failedCount} PDF hatası)` : ''}${saveError ? ` — kayıt uyarısı: ${saveError}` : ''}${bulkCancelRef.current ? ' (iptal edildi)' : ''}.`
       );
     } finally {
       setBulkProgress(null);
@@ -1006,50 +1065,49 @@ const Quotes = () => {
     }
   };
 
-  // Tüm Teklifleri Taslak Olarak Kalıcı Kaydet
+  // Tüm Teklifleri Taslak Olarak Kalıcı Kaydet (Tek Atomik Transaction)
   const handleSaveAllQuotes = async () => {
     const targets = getTargetFirms();
     if (targets.length === 0) return;
 
+    const payload = targets
+      .map(firm => {
+        const q = quotesRef.current[firm.id];
+        if (!q) return null;
+        return {
+          firmId: firm.id,
+          proposedBasePersonLimit: q.newBasePersonLimit,
+          proposedBaseFee: q.newBaseFee,
+          proposedExtraPersonFee: q.newExtraPersonFee,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    if (payload.length === 0) {
+      showToast('info', 'Kaydedilecek teklif verisi bulunamadı.');
+      return;
+    }
+
     setIsSavingAll(true);
     bulkCancelRef.current = false;
-    setBulkProgress({ mode: 'save', current: 0, total: targets.length, label: 'Kaydediliyor...' });
-    let savedCount = 0;
-    let errorCount = 0;
+    setBulkProgress({ mode: 'save', current: payload.length, total: payload.length, label: `${payload.length} firma tek seferde kaydediliyor...` });
 
     try {
-      for (let i = 0; i < targets.length; i++) {
-        if (bulkCancelRef.current) break;
-        const firm = targets[i];
-        const q = quotesRef.current[firm.id];
-        if (!q) continue;
-        setBulkProgress({ mode: 'save', current: i + 1, total: targets.length, label: firm.name });
-        try {
-          const updatedFirm: Firm = {
-            ...firm,
-            proposedBasePersonLimit: q.newBasePersonLimit,
-            proposedBaseFee: q.newBaseFee,
-            proposedExtraPersonFee: q.newExtraPersonFee,
-            quoteStatus: !firm.quoteStatus || firm.quoteStatus === 'BEKLIYOR' ? 'ONAYDA' : firm.quoteStatus,
-          };
-          const saved = await db.updateFirm(updatedFirm);
-          patchSingleFirmInState(saved, false, true);
-          savedCount++;
-        } catch {
-          errorCount++;
-        }
-      }
+      const res = await db.bulkUpdateFirmQuotes('save', payload);
+      patchManyFirmsInState(res.firms, false, true);
       showToast(
-        errorCount ? 'info' : 'success',
-        `${savedCount} firmanın teklif taslağı kalıcı kaydedildi${errorCount ? ` (${errorCount} hata)` : ''}.`
+        res.skippedCount > 0 ? 'info' : 'success',
+        `${res.updatedCount} firmanın teklif taslağı tek seferde kalıcı kaydedildi${res.skippedCount ? ` (${res.skippedCount} firma atlandı)` : ''}.`
       );
+    } catch (err: any) {
+      showToast('error', `Teklifler kaydedilemedi: ${err?.message || 'Sunucu hatası'}`);
     } finally {
       setIsSavingAll(false);
       setBulkProgress(null);
     }
   };
 
-  // Tüm Teklifleri Onayla ve Ana Sözleşme Fiyatına İşle
+  // Tüm Teklifleri Onayla ve Ana Sözleşme Fiyatına İşle (Tek Atomik Transaction)
   const handleApproveAllQuotes = async () => {
     const targets = getTargetFirms().filter(f => {
       const q = quotesRef.current[f.id];
@@ -1069,40 +1127,31 @@ const Quotes = () => {
       return;
     }
 
+    const payload = targets
+      .map(firm => {
+        const q = quotesRef.current[firm.id];
+        if (!q) return null;
+        return {
+          firmId: firm.id,
+          proposedBasePersonLimit: q.newBasePersonLimit,
+          proposedBaseFee: q.newBaseFee,
+          proposedExtraPersonFee: q.newExtraPersonFee,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
     bulkCancelRef.current = false;
-    setBulkProgress({ mode: 'approve', current: 0, total: targets.length, label: 'Onaylanıyor...' });
-    let approvedCount = 0;
-    let errorCount = 0;
+    setBulkProgress({ mode: 'approve', current: payload.length, total: payload.length, label: `${payload.length} firma tek seferde onaylanıyor...` });
 
     try {
-      for (let i = 0; i < targets.length; i++) {
-        if (bulkCancelRef.current) break;
-        const firm = targets[i];
-        const q = quotesRef.current[firm.id];
-        if (!q) continue;
-        setBulkProgress({ mode: 'approve', current: i + 1, total: targets.length, label: firm.name });
-        try {
-          const updatedFirm: Firm = {
-            ...firm,
-            quoteStatus: 'ONAYLANDI',
-            basePersonLimit: q.newBasePersonLimit,
-            baseFee: q.newBaseFee,
-            extraPersonFee: q.newExtraPersonFee,
-            proposedBasePersonLimit: q.newBasePersonLimit,
-            proposedBaseFee: q.newBaseFee,
-            proposedExtraPersonFee: q.newExtraPersonFee,
-          };
-          const saved = await db.updateFirm(updatedFirm);
-          patchSingleFirmInState(saved, true, true);
-          approvedCount++;
-        } catch {
-          errorCount++;
-        }
-      }
+      const res = await db.bulkUpdateFirmQuotes('approve', payload);
+      patchManyFirmsInState(res.firms, true, true);
       showToast(
-        errorCount ? 'info' : 'success',
-        `${approvedCount} firmanın sözleşme fiyatları kalıcı güncellendi${errorCount ? ` (${errorCount} hata)` : ''}.`
+        res.skippedCount > 0 ? 'info' : 'success',
+        `${res.updatedCount} firmanın sözleşme fiyatları tek seferde kalıcı güncellendi${res.skippedCount ? ` (${res.skippedCount} firma atlandı)` : ''}.`
       );
+    } catch (err: any) {
+      showToast('error', `Toplu onay kaydedilemedi: ${err?.message || 'Sunucu hatası'}`);
     } finally {
       setBulkProgress(null);
     }

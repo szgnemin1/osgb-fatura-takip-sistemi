@@ -258,6 +258,52 @@ export const db = {
     }
   },
 
+  bulkUpdateFirmQuotes: async (
+    mode: 'save' | 'approve',
+    items: Array<{
+      firmId: string;
+      proposedBasePersonLimit: number;
+      proposedBaseFee: number;
+      proposedExtraPersonFee: number;
+    }>
+  ): Promise<{ updatedCount: number; skippedCount: number; firms: Firm[] }> => {
+    beginLocalWrite();
+    try {
+      const resp = await fetchWithAuth('/api/firms/bulk-quotes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, items })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.success) {
+        throw new Error(data?.error || 'Toplu teklif güncellemesi sunucuya kaydedilemedi.');
+      }
+      const savedFirms: Firm[] = Array.isArray(data.firms) ? data.firms : [];
+      if (savedFirms.length > 0) {
+        const savedMap = new Map<string, Firm>();
+        savedFirms.forEach(f => savedMap.set(f.id, f));
+        const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
+        const existingIds = new Set<string>();
+        const nextFirms = firms.map(f => {
+          existingIds.add(f.id);
+          return savedMap.get(f.id) || f;
+        });
+        savedFirms.forEach(f => {
+          if (!existingIds.has(f.id)) nextFirms.push(f);
+        });
+        localStorage.setItem(STORAGE_KEYS.FIRMS, JSON.stringify(nextFirms));
+        notifyListeners();
+      }
+      return {
+        updatedCount: Number(data.updatedCount) || savedFirms.length,
+        skippedCount: Number(data.skippedCount) || 0,
+        firms: savedFirms
+      };
+    } finally {
+      endLocalWrite();
+    }
+  },
+
   deleteFirm: (id: string) => {
     const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
     setStorage(STORAGE_KEYS.FIRMS, firms.filter(f => f.id !== id));
