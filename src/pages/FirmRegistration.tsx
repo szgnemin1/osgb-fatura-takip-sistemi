@@ -510,20 +510,12 @@ const FirmRegistration = () => {
     const label = makePassive ? 'PASİFE' : 'AKTİFE';
     if (!window.confirm(`Seçili ${selectedFirms.length} firmayı ${label} almak istediğinize emin misiniz?`)) return;
 
-    const nowIso = new Date().toISOString();
     try {
-      for (const id of selectedFirms) {
-        const f = existingFirms.find(x => x.id === id);
-        if (!f) continue;
-        await db.updateFirm({
-          ...f,
-          isPassive: makePassive,
-          passiveDate: makePassive ? nowIso : undefined
-        });
-        db.syncFirmPassiveToTetkik(f.id, f.name, makePassive);
-      }
+      const res = await db.bulkToggleFirmsPassive(selectedFirms, makePassive);
       setSelectedFirms([]);
-      setSuccessMessage(`${selectedFirms.length} firma ${makePassive ? 'pasife' : 'aktife'} alındı.`);
+      setSuccessMessage(
+        `${res.updatedCount} firma tek seferde ${makePassive ? 'pasife' : 'aktife'} alındı${res.skippedCount ? ` (${res.skippedCount} atlandı)` : ''}.`
+      );
       setTimeout(() => setSuccessMessage(''), 3000);
       loadFirms();
     } catch (err: any) {

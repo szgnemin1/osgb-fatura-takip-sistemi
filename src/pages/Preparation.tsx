@@ -1110,9 +1110,13 @@ const Preparation = () => {
       if (financials.grandTotal <= 0) return alert("Tutar 0 olduğu için fatura oluşturulamaz.");
       if (!window.confirm(`${firm.name} için ${new Intl.NumberFormat('tr-TR', { style: 'currency', currency: 'TRY' }).format(financials.grandTotal)} tutarında taslak fatura oluşturulsun mu?`)) return;
 
-      const success = await createTransactionRecord(firm, item, financials);
-      if (success) {
-          alert("Fatura taslağı oluşturuldu ve kaydedildi.");
+      try {
+          const success = await createTransactionRecord(firm, item, financials);
+          if (success) {
+              alert("Fatura taslağı oluşturuldu ve kaydedildi.");
+          }
+      } catch (err: any) {
+          alert("Fatura kaydedilemedi: " + (err?.message || "Sunucu hatası"));
       }
   };
 
@@ -1228,21 +1232,25 @@ const Preparation = () => {
       });
 
       if (newTransactions.length > 0) {
-          if (extIdsToBill.length > 0 && db.markExternalHealthServicesAsBilled) {
-              db.markExternalHealthServicesAsBilled(extIdsToBill);
-          }
-          setItems(updatedPrepItems);
-          await persistPrepItems(updatedPrepItems, true);
+          try {
+              // Önce faturaları sunucuya atomik kaydet; hata olursa sağlık kayıtlarını işaretleme ve sahte başarı gösterme
+              await db.addTransactionsBulk(newTransactions);
 
-          // Toplu olarak atomic şekilde ekle ve doğrudan sunucuya yazılmasını bekle
-          await db.addTransactionsBulk(newTransactions);
+              if (extIdsToBill.length > 0 && db.markExternalHealthServicesAsBilled) {
+                  db.markExternalHealthServicesAsBilled(extIdsToBill);
+              }
+              setItems(updatedPrepItems);
+              await persistPrepItems(updatedPrepItems, true);
 
-          let msg = `${newTransactions.length} adet fatura taslağı oluşturuldu ve kaydedildi.`;
-          if (skippedExistingCount > 0) {
-              msg += `\n(${skippedExistingCount} firmanın zaten bekleyen taslağı olduğu için mükerrer fatura önlendi).`;
+              let msg = `${newTransactions.length} adet fatura taslağı oluşturuldu ve kaydedildi.`;
+              if (skippedExistingCount > 0) {
+                  msg += `\n(${skippedExistingCount} firmanın zaten bekleyen taslağı olduğu için mükerrer fatura önlendi).`;
+              }
+              alert(msg);
+              navigate('/invoices');
+          } catch (err: any) {
+              alert("Faturalar kaydedilemedi: " + (err?.message || "Sunucu hatası"));
           }
-          alert(msg);
-          navigate('/invoices');
       } else {
           if (skippedExistingCount > 0) {
               alert(`Seçilen firmaların tümünün (${skippedExistingCount} firma) bu ay için zaten bekleyen fatura taslağı mevcut.`);

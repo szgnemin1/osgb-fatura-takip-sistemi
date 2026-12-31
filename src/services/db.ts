@@ -304,108 +304,178 @@ export const db = {
     }
   },
 
+  bulkToggleFirmsPassive: async (
+    ids: string[],
+    isPassive: boolean
+  ): Promise<{ updatedCount: number; skippedCount: number; firms: Firm[] }> => {
+    if (!ids || ids.length === 0) return { updatedCount: 0, skippedCount: 0, firms: [] };
+    beginLocalWrite();
+    try {
+      const resp = await fetchWithAuth('/api/firms/bulk-passive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, isPassive })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.success) {
+        throw new Error(data?.error || 'Toplu firma durumu sunucuya kaydedilemedi.');
+      }
+      const savedFirms: Firm[] = Array.isArray(data.firms) ? data.firms : [];
+      if (savedFirms.length > 0) {
+        const savedMap = new Map<string, Firm>();
+        savedFirms.forEach(f => savedMap.set(f.id, f));
+        const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
+        const nextFirms = firms.map(f => savedMap.get(f.id) || f);
+        localStorage.setItem(STORAGE_KEYS.FIRMS, JSON.stringify(nextFirms));
+        notifyListeners();
+      }
+      return {
+        updatedCount: Number(data.updatedCount) || savedFirms.length,
+        skippedCount: Number(data.skippedCount) || 0,
+        firms: savedFirms
+      };
+    } finally {
+      endLocalWrite();
+    }
+  },
+
   deleteFirm: (id: string) => {
     const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
-    setStorage(STORAGE_KEYS.FIRMS, firms.filter(f => f.id !== id));
+    localStorage.setItem(STORAGE_KEYS.FIRMS, JSON.stringify(firms.filter(f => f.id !== id)));
 
     // Kaskad: Bu firmaya ait faturaları ve hazırlık kayıtlarını da temizle
     const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
     const remainingTrans = transactions.filter(t => t.firmId !== id);
     if (remainingTrans.length !== transactions.length) {
-      setStorage(STORAGE_KEYS.TRANSACTIONS, remainingTrans);
+      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(remainingTrans));
     }
     const preparation = getStorage<PreparationItem[]>(STORAGE_KEYS.PREPARATION, []);
     const remainingPrep = preparation.filter(p => p.firmId !== id);
     if (remainingPrep.length !== preparation.length) {
-      setStorage(STORAGE_KEYS.PREPARATION, remainingPrep);
+      localStorage.setItem(STORAGE_KEYS.PREPARATION, JSON.stringify(remainingPrep));
     }
+    notifyListeners();
 
     if (!isElectron) {
+      beginLocalWrite();
       fetchWithAuth('/api/firms/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id })
-      }).catch(() => {});
+      })
+        .then(async resp => {
+          if (!resp.ok) {
+            const errText = await resp.text().catch(() => '');
+            console.error('Firma silme sunucu hatası:', resp.status, errText);
+            await db.initData(true);
+          }
+        })
+        .catch(async err => {
+          console.error('Firma silme ağ hatası:', err);
+          await db.initData(true);
+        })
+        .finally(() => endLocalWrite());
     }
   },
 
   deleteFirmsBulk: (ids: string[]) => {
     const firms = getStorage<Firm[]>(STORAGE_KEYS.FIRMS, []);
-    setStorage(STORAGE_KEYS.FIRMS, firms.filter(f => !ids.includes(f.id)));
+    localStorage.setItem(STORAGE_KEYS.FIRMS, JSON.stringify(firms.filter(f => !ids.includes(f.id))));
 
     // Kaskad: Bu firmalara ait faturaları ve hazırlık kayıtlarını da temizle
     const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
     const remainingTrans = transactions.filter(t => !ids.includes(t.firmId));
     if (remainingTrans.length !== transactions.length) {
-      setStorage(STORAGE_KEYS.TRANSACTIONS, remainingTrans);
+      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(remainingTrans));
     }
     const preparation = getStorage<PreparationItem[]>(STORAGE_KEYS.PREPARATION, []);
     const remainingPrep = preparation.filter(p => !ids.includes(p.firmId));
     if (remainingPrep.length !== preparation.length) {
-      setStorage(STORAGE_KEYS.PREPARATION, remainingPrep);
+      localStorage.setItem(STORAGE_KEYS.PREPARATION, JSON.stringify(remainingPrep));
     }
+    notifyListeners();
 
     if (!isElectron) {
+      beginLocalWrite();
       fetchWithAuth('/api/firms/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids })
-      }).catch(() => {});
+      })
+        .then(async resp => {
+          if (!resp.ok) {
+            const errText = await resp.text().catch(() => '');
+            console.error('Toplu firma silme sunucu hatası:', resp.status, errText);
+            await db.initData(true);
+          }
+        })
+        .catch(async err => {
+          console.error('Toplu firma silme ağ hatası:', err);
+          await db.initData(true);
+        })
+        .finally(() => endLocalWrite());
     }
   },
 
   getTransactions: (): Transaction[] => getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []).map(t => ({...t, status: t.status || 'APPROVED'})),
 
   addTransaction: async (transaction: Omit<Transaction, 'id'>) => {
-    const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
     const newTransaction: Transaction = { ...transaction, id: generateId() };
-    const updated = [...transactions, newTransaction];
-    localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(updated));
-    notifyListeners();
-    if (!isElectron) {
-      try {
-        await fetchWithAuth('/api/transactions/bulk', {
+    beginLocalWrite();
+    try {
+      if (!isElectron) {
+        const resp = await fetchWithAuth('/api/transactions/bulk', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ transactions: [newTransaction] })
         });
-      } catch (_) {
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data?.success) {
+          throw new Error(data?.error || 'Fatura sunucuya kaydedilemedi.');
+        }
+      }
+      const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify([...transactions, newTransaction]));
+      notifyListeners();
+      if (isElectron) {
         await persistData();
       }
-    } else {
-      await persistData();
+      return newTransaction;
+    } finally {
+      endLocalWrite();
     }
-    return newTransaction;
   },
 
   addTransactionsBulk: async (newTransactionsList: Omit<Transaction, 'id'>[]) => {
     if (!newTransactionsList || newTransactionsList.length === 0) return [];
-    const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
     const createdList: Transaction[] = newTransactionsList.map(t => ({
       ...t,
       id: generateId()
     }));
-    
-    // Tek seferde LocalStorage'a yaz ve listener'ları bilgilendir
-    const updated = [...transactions, ...createdList];
-    localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(updated));
-    notifyListeners();
-    
-    // Anında ve garantili olarak sunucuya yaz
-    if (!isElectron) {
-      try {
-        await fetchWithAuth('/api/transactions/bulk', {
+
+    beginLocalWrite();
+    try {
+      if (!isElectron) {
+        const resp = await fetchWithAuth('/api/transactions/bulk', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ transactions: createdList })
         });
-      } catch (_) {
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data?.success) {
+          throw new Error(data?.error || 'Faturalar sunucuya kaydedilemedi.');
+        }
+      }
+      const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify([...transactions, ...createdList]));
+      notifyListeners();
+      if (isElectron) {
         await persistData();
       }
-    } else {
-      await persistData();
+      return createdList;
+    } finally {
+      endLocalWrite();
     }
-    return createdList;
   },
 
   updateTransaction: (transaction: Transaction) => {
@@ -420,47 +490,69 @@ export const db = {
   updateTransactionStatus: async (id: string, status: 'APPROVED' | 'PENDING') => {
     const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
     const target = transactions.find(t => t.id === id);
-    const updated = transactions.map(t => t.id === id ? { ...t, status } : t);
-    localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(updated));
-    notifyListeners();
+    if (!target) throw new Error('Güncellenecek fatura bulunamadı.');
+    const nextTx: Transaction = { ...target, status };
 
-    if (status === 'APPROVED' && !isElectron) {
-       try {
-           await fetchWithAuth('/api/transactions/approve', {
-               method: 'POST',
-               headers: { 'Content-Type': 'application/json' },
-               body: JSON.stringify({ id, transaction: target ? { ...target, status: 'APPROVED' } : undefined })
-           });
-       } catch (e) {
-           console.error('Onay hatası:', e);
-           persistData();
-       }
-    } else {
-       persistData();
+    beginLocalWrite();
+    try {
+      if (!isElectron) {
+        const endpoint = status === 'APPROVED' ? '/api/transactions/approve' : '/api/transactions/bulk';
+        const body = status === 'APPROVED'
+          ? { id, transaction: nextTx }
+          : { transactions: [nextTx] };
+        const resp = await fetchWithAuth(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data?.success) {
+          throw new Error(data?.error || 'Fatura durumu sunucuda güncellenemedi.');
+        }
+      }
+      const current = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      const updated = current.map(t => t.id === id ? { ...t, status } : t);
+      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(updated));
+      notifyListeners();
+      if (isElectron) {
+        await persistData();
+      }
+    } finally {
+      endLocalWrite();
     }
   },
 
   updateTransactionsStatusBulk: async (ids: string[], status: 'APPROVED' | 'PENDING') => {
     if (!ids || ids.length === 0) return;
-    const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
     const idSet = new Set(ids);
-    const updated = transactions.map(t => idSet.has(t.id) ? { ...t, status } : t);
-    localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(updated));
-    notifyListeners();
+    const transactions = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
 
-    if (status === 'APPROVED' && !isElectron) {
-       try {
-           await fetchWithAuth('/api/transactions/approve', {
-               method: 'POST',
-               headers: { 'Content-Type': 'application/json' },
-               body: JSON.stringify({ ids })
-           });
-       } catch (e) {
-           console.error('Toplu onay hatası:', e);
-           persistData();
-       }
-    } else {
-       persistData();
+    beginLocalWrite();
+    try {
+      if (!isElectron) {
+        const endpoint = status === 'APPROVED' ? '/api/transactions/approve' : '/api/transactions/bulk';
+        const body = status === 'APPROVED'
+          ? { ids }
+          : { transactions: transactions.filter(t => idSet.has(t.id)).map(t => ({ ...t, status })) };
+        const resp = await fetchWithAuth(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data?.success) {
+          throw new Error(data?.error || 'Toplu fatura durumu sunucuda güncellenemedi.');
+        }
+      }
+      const current = getStorage<Transaction[]>(STORAGE_KEYS.TRANSACTIONS, []);
+      const updated = current.map(t => idSet.has(t.id) ? { ...t, status } : t);
+      localStorage.setItem(STORAGE_KEYS.TRANSACTIONS, JSON.stringify(updated));
+      notifyListeners();
+      if (isElectron) {
+        await persistData();
+      }
+    } finally {
+      endLocalWrite();
     }
   },
 
@@ -524,13 +616,26 @@ export const db = {
   addExpenseCategory: (name: string, extra?: Partial<Omit<ExpenseCategory, 'id' | 'name'>>) => {
     const cats = getStorage<ExpenseCategory[]>(STORAGE_KEYS.EXPENSE_CATEGORIES, []);
     const newCat: ExpenseCategory = { id: generateId(), name, ...(extra || {}) };
-    setStorage(STORAGE_KEYS.EXPENSE_CATEGORIES, [...cats, newCat]);
+    localStorage.setItem(STORAGE_KEYS.EXPENSE_CATEGORIES, JSON.stringify([...cats, newCat]));
+    notifyListeners();
     if (!isElectron) {
+      beginLocalWrite();
       fetchWithAuth('/api/expense-categories/upsert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ item: newCat })
-      }).catch(() => {});
+      })
+        .then(async resp => {
+          if (!resp.ok) {
+            console.error('Gider kategorisi ekleme hatası:', resp.status, await resp.text().catch(() => ''));
+            await db.initData(true);
+          }
+        })
+        .catch(async err => {
+          console.error('Gider kategorisi ağ hatası:', err);
+          await db.initData(true);
+        })
+        .finally(() => endLocalWrite());
     }
     return newCat;
   },
@@ -538,34 +643,60 @@ export const db = {
   updateExpenseCategory: (updated: ExpenseCategory) => {
     const cats = getStorage<ExpenseCategory[]>(STORAGE_KEYS.EXPENSE_CATEGORIES, []);
     const next = cats.map(c => c.id === updated.id ? { ...c, ...updated } : c);
-    setStorage(STORAGE_KEYS.EXPENSE_CATEGORIES, next);
+    localStorage.setItem(STORAGE_KEYS.EXPENSE_CATEGORIES, JSON.stringify(next));
+    notifyListeners();
     if (!isElectron) {
+      beginLocalWrite();
       fetchWithAuth('/api/expense-categories/upsert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ item: updated })
-      }).catch(() => {});
+      })
+        .then(async resp => {
+          if (!resp.ok) {
+            console.error('Gider kategorisi güncelleme hatası:', resp.status, await resp.text().catch(() => ''));
+            await db.initData(true);
+          }
+        })
+        .catch(async err => {
+          console.error('Gider kategorisi güncelleme ağ hatası:', err);
+          await db.initData(true);
+        })
+        .finally(() => endLocalWrite());
     }
     return updated;
   },
 
   deleteExpenseCategory: (id: string) => {
     const cats = getStorage<ExpenseCategory[]>(STORAGE_KEYS.EXPENSE_CATEGORIES, []);
-    setStorage(STORAGE_KEYS.EXPENSE_CATEGORIES, cats.filter(c => c.id !== id));
+    localStorage.setItem(STORAGE_KEYS.EXPENSE_CATEGORIES, JSON.stringify(cats.filter(c => c.id !== id)));
 
     // Bu kategoriye ait giderleri de temizle
     const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []);
     const remainingExpenses = expenses.filter(e => e.categoryId !== id);
     if (remainingExpenses.length !== expenses.length) {
-      setStorage(STORAGE_KEYS.EXPENSES, remainingExpenses);
+      localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify(remainingExpenses));
     }
+    notifyListeners();
 
     if (!isElectron) {
+      beginLocalWrite();
       fetchWithAuth('/api/expense-categories/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id })
-      }).catch(() => {});
+      })
+        .then(async resp => {
+          if (!resp.ok) {
+            console.error('Gider kategorisi silme hatası:', resp.status, await resp.text().catch(() => ''));
+            await db.initData(true);
+          }
+        })
+        .catch(async err => {
+          console.error('Gider kategorisi silme ağ hatası:', err);
+          await db.initData(true);
+        })
+        .finally(() => endLocalWrite());
     }
   },
 
@@ -627,18 +758,31 @@ export const db = {
       entryType: expense.entryType || 'INVOICE',
     };
     const next = db.recalculateExpenseInvoiceStatuses([...expenses, newExpense]);
-    setStorage(STORAGE_KEYS.EXPENSES, next);
+    localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify(next));
+    notifyListeners();
     if (!isElectron) {
       const changedItems = next.filter(item => {
         const prev = prevMap.get(item.id);
         return !prev || prev.status !== item.status || prev.paymentDate !== item.paymentDate;
       });
       if (changedItems.length > 0) {
+        beginLocalWrite();
         fetchWithAuth('/api/expenses/upsert', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ items: changedItems })
-        }).catch(() => {});
+        })
+          .then(async resp => {
+            if (!resp.ok) {
+              console.error('Gider ekleme hatası:', resp.status, await resp.text().catch(() => ''));
+              await db.initData(true);
+            }
+          })
+          .catch(async err => {
+            console.error('Gider ekleme ağ hatası:', err);
+            await db.initData(true);
+          })
+          .finally(() => endLocalWrite());
       }
     }
     return next.find(e => e.id === newExpense.id) || newExpense;
@@ -649,7 +793,8 @@ export const db = {
     const prevMap = new Map(expenses.map(e => [e.id, e]));
     const mapped = expenses.map(e => e.id === updated.id ? { ...e, ...updated } : e);
     const next = db.recalculateExpenseInvoiceStatuses(mapped);
-    setStorage(STORAGE_KEYS.EXPENSES, next);
+    localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify(next));
+    notifyListeners();
     if (!isElectron) {
       const changedItems = next.filter(item => {
         if (item.id === updated.id) return true;
@@ -657,11 +802,23 @@ export const db = {
         return !prev || prev.status !== item.status || prev.paymentDate !== item.paymentDate;
       });
       if (changedItems.length > 0) {
+        beginLocalWrite();
         fetchWithAuth('/api/expenses/upsert', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ items: changedItems })
-        }).catch(() => {});
+        })
+          .then(async resp => {
+            if (!resp.ok) {
+              console.error('Gider güncelleme hatası:', resp.status, await resp.text().catch(() => ''));
+              await db.initData(true);
+            }
+          })
+          .catch(async err => {
+            console.error('Gider güncelleme ağ hatası:', err);
+            await db.initData(true);
+          })
+          .finally(() => endLocalWrite());
       }
     }
     return next.find(e => e.id === updated.id) || updated;
@@ -671,24 +828,44 @@ export const db = {
     const expenses = getStorage<Expense[]>(STORAGE_KEYS.EXPENSES, []);
     const prevMap = new Map(expenses.map(e => [e.id, e]));
     const remaining = db.recalculateExpenseInvoiceStatuses(expenses.filter(e => e.id !== id));
-    setStorage(STORAGE_KEYS.EXPENSES, remaining);
+    localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify(remaining));
+    notifyListeners();
     if (!isElectron) {
-      fetchWithAuth('/api/expenses/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id })
-      }).catch(() => {});
+      beginLocalWrite();
       const changedInvoices = remaining.filter(item => {
         const prev = prevMap.get(item.id);
         return prev && (prev.status !== item.status || prev.paymentDate !== item.paymentDate);
       });
-      if (changedInvoices.length > 0) {
-        fetchWithAuth('/api/expenses/upsert', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ items: changedInvoices })
-        }).catch(() => {});
-      }
+      (async () => {
+        try {
+          const delResp = await fetchWithAuth('/api/expenses/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id })
+          });
+          if (!delResp.ok) {
+            console.error('Gider silme hatası:', delResp.status, await delResp.text().catch(() => ''));
+            await db.initData(true);
+            return;
+          }
+          if (changedInvoices.length > 0) {
+            const upResp = await fetchWithAuth('/api/expenses/upsert', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ items: changedInvoices })
+            });
+            if (!upResp.ok) {
+              console.error('Gider durum senkron hatası:', upResp.status, await upResp.text().catch(() => ''));
+              await db.initData(true);
+            }
+          }
+        } catch (err) {
+          console.error('Gider silme ağ hatası:', err);
+          await db.initData(true);
+        } finally {
+          endLocalWrite();
+        }
+      })();
     }
   },
 
@@ -726,26 +903,52 @@ export const db = {
   markExternalHealthServicesAsBilled: (ids: string[]) => {
       const services = getStorage<any[]>(STORAGE_KEYS.EXTERNAL_HEALTH, []);
       const updated = services.map(s => ids.includes(s.id) ? { ...s, isBilled: true } : s);
-      setStorage(STORAGE_KEYS.EXTERNAL_HEALTH, updated);
+      localStorage.setItem(STORAGE_KEYS.EXTERNAL_HEALTH, JSON.stringify(updated));
+      notifyListeners();
       if (!isElectron) {
+        beginLocalWrite();
         fetchWithAuth('/api/external-health/bill', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ids, isBilled: true })
-        }).catch(() => {});
+        })
+          .then(async resp => {
+            if (!resp.ok) {
+              console.error('Sağlık faturalandı işaretleme hatası:', resp.status, await resp.text().catch(() => ''));
+              await db.initData(true);
+            }
+          })
+          .catch(async err => {
+            console.error('Sağlık faturalandı ağ hatası:', err);
+            await db.initData(true);
+          })
+          .finally(() => endLocalWrite());
       }
   },
 
   markExternalHealthServicesAsUnbilled: (ids: string[]) => {
       const services = getStorage<any[]>(STORAGE_KEYS.EXTERNAL_HEALTH, []);
       const updated = services.map(s => ids.includes(s.id) ? { ...s, isBilled: false } : s);
-      setStorage(STORAGE_KEYS.EXTERNAL_HEALTH, updated);
+      localStorage.setItem(STORAGE_KEYS.EXTERNAL_HEALTH, JSON.stringify(updated));
+      notifyListeners();
       if (!isElectron) {
+        beginLocalWrite();
         fetchWithAuth('/api/external-health/bill', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ids, isBilled: false })
-        }).catch(() => {});
+        })
+          .then(async resp => {
+            if (!resp.ok) {
+              console.error('Sağlık fatura geri alma hatası:', resp.status, await resp.text().catch(() => ''));
+              await db.initData(true);
+            }
+          })
+          .catch(async err => {
+            console.error('Sağlık fatura geri alma ağ hatası:', err);
+            await db.initData(true);
+          })
+          .finally(() => endLocalWrite());
       }
   },
 

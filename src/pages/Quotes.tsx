@@ -1044,6 +1044,16 @@ const Quotes = () => {
         return;
       }
 
+      // Kullanıcı "Tümünü Kaydet"e basmadan doğrudan "Toplu Gönder"e bassa bile yeni fiyatlar kaybolmasın
+      const savePayload = items.map(it => ({
+        firmId: it.firmId,
+        proposedBasePersonLimit: it.quote.newBasePersonLimit,
+        proposedBaseFee: it.quote.newBaseFee,
+        proposedExtraPersonFee: it.quote.newExtraPersonFee,
+      }));
+      const savedQuotesRes = await db.bulkUpdateFirmQuotes('save', savePayload);
+      patchManyFirmsInState(savedQuotesRes.firms, false, true);
+
       const startRes = await db.startDirectQuoteBulkQueue({
         title: `${quoteYear} Yılı Toplu Fiyat Teklifi (${items.length} firma)`,
         quoteYear,

@@ -2027,7 +2027,7 @@ app.post('/api/save', authenticateToken, async (req, res) => {
         // SQLite Aktarımı (Çoklu kullanıcıda diğer operatörlerin verilerini ezmeyi önle)
         await upsertTable('osgb_firms', 'firms', 'id', false);
         await upsertTable('osgb_transactions', 'transactions', 'id', false);
-        await upsertTable('osgb_preparation', 'preparation', 'firmId', true);
+        await upsertTable('osgb_preparation', 'preparation', 'firmId', false);
         await upsertTable('osgb_expense_categories', 'expense_categories', 'id', false);
         await upsertTable('osgb_expenses', 'expenses', 'id', false);
         await upsertTable('osgb_external_health', 'external_health', 'id', false);
@@ -2331,6 +2331,86 @@ app.post('/api/firms/bulk-quotes', authenticateToken, async (req, res) => {
     }
 });
 
+// 3.2.1c API: Toplu Firma Aktif / Pasif Güncelleme (Atomik Tek Transaction)
+app.post('/api/firms/bulk-passive', authenticateToken, async (req, res) => {
+    const ids = req.body?.ids;
+    const isPassive = Boolean(req.body?.isPassive);
+
+    if (!Array.isArray(ids) || ids.length === 0) {
+        return res.status(400).json({ error: 'Güncellenecek firma listesi boş olamaz.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const uniqueIds = Array.from(new Set(ids.map(x => String(x || '').trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) {
+        return res.status(400).json({ error: 'Geçerli firma ID bulunamadı.' });
+    }
+
+    let txStarted = false;
+    let selectStmt = null;
+    let upsertStmt = null;
+    const updatedFirms = [];
+    let skippedCount = 0;
+
+    try {
+        await db.run('BEGIN IMMEDIATE TRANSACTION');
+        txStarted = true;
+
+        selectStmt = await db.prepare('SELECT data FROM firms WHERE id = ?');
+        upsertStmt = await db.prepare('INSERT OR REPLACE INTO firms (id, data) VALUES (?, ?)');
+
+        for (const firmId of uniqueIds) {
+            const row = await selectStmt.get(firmId);
+            if (!row || !row.data) {
+                skippedCount++;
+                continue;
+            }
+            let existing;
+            try {
+                existing = JSON.parse(row.data);
+            } catch {
+                skippedCount++;
+                continue;
+            }
+
+            const updatedFirm = {
+                ...existing,
+                isPassive,
+                passiveDate: isPassive ? nowIso : undefined
+            };
+            await upsertStmt.run(firmId, JSON.stringify(updatedFirm));
+            updatedFirms.push(updatedFirm);
+        }
+
+        await selectStmt.finalize();
+        selectStmt = null;
+        await upsertStmt.finalize();
+        upsertStmt = null;
+        await db.run('COMMIT');
+        txStarted = false;
+
+        io.emit('db_updated');
+        res.json({
+            success: true,
+            updatedCount: updatedFirms.length,
+            skippedCount,
+            firms: updatedFirms
+        });
+    } catch (e) {
+        if (selectStmt) {
+            try { await selectStmt.finalize(); } catch (_) {}
+        }
+        if (upsertStmt) {
+            try { await upsertStmt.finalize(); } catch (_) {}
+        }
+        if (txStarted) {
+            try { await db.run('ROLLBACK'); } catch (_) {}
+        }
+        console.error('Toplu aktif/pasif güncelleme hatası:', e);
+        res.status(500).json({ error: 'Toplu aktif/pasif güncellenemedi: ' + e.message });
+    }
+});
+
 // 3.2.2 API: Hazırlık Satırı Ekle/Güncelle (Atomik Tekil veya Toplu)
 app.post('/api/preparation/upsert', authenticateToken, async (req, res) => {
     try {
@@ -2591,6 +2671,7 @@ app.post('/api/transactions/approve', authenticateToken, async (req, res) => {
 
         await db.run('BEGIN IMMEDIATE TRANSACTION');
         const updateStmt = await db.prepare('INSERT OR REPLACE INTO transactions (id, firmId, data) VALUES (?, ?, ?)');
+        const approvedIds = [];
 
         for (const targetId of targetIds) {
             const existing = await db.get('SELECT data FROM transactions WHERE id = ?', targetId);
@@ -2603,14 +2684,22 @@ app.post('/api/transactions/approve', authenticateToken, async (req, res) => {
             }
             if (t) {
                 await updateStmt.run(targetId, t.firmId || null, JSON.stringify(t));
-                io.emit('transaction_approved', { id: targetId });
+                approvedIds.push(targetId);
             }
         }
         await updateStmt.finalize();
         await db.run('COMMIT');
 
+        if (approvedIds.length <= 5) {
+            for (const approvedId of approvedIds) {
+                io.emit('transaction_approved', { id: approvedId });
+            }
+        }
+        if (approvedIds.length > 0) {
+            io.emit('transactions_approved', { ids: approvedIds });
+        }
         io.emit('db_updated');
-        return res.json({ success: true, approvedCount: targetIds.length });
+        return res.json({ success: true, approvedCount: approvedIds.length, ids: approvedIds });
     } catch (e) {
         try { await db.run('ROLLBACK'); } catch (_) {}
         console.error('Onay hatası:', e);
@@ -7755,24 +7844,32 @@ app.post('/api/quotes/bulk-queue/start-direct', authenticateToken, async (req, r
         const yr = parseInt(quoteYear, 10) || (new Date().getFullYear() + 1);
         const safeTitle = String(title || `${yr} Yılı Toplu Fiyat Teklifi (${items.length} firma)`).trim();
 
-        await db.run(
-            "INSERT INTO bulk_send_jobs (id, kind, title, status, total_count, sent_count, failed_count, current_label) VALUES (?, 'QUOTE', ?, 'RUNNING', ?, 0, 0, 'Başlatılıyor...')",
-            [jobId, safeTitle, items.length]
-        );
+        let txStarted = false;
+        let insertItemStmt = null;
+        try {
+            await db.run('BEGIN IMMEDIATE TRANSACTION');
+            txStarted = true;
 
-        for (const it of items) {
-            const safeName = String(it.fileName || `Teklif_${yr}_${it.firmName || 'Firma'}.pdf`).replace(/[^\w.-çğıöşüÇĞİÖŞÜ]/g, '_');
-            const metaPayload = {
-                quoteYear: yr,
-                introText: String(introText || ''),
-                footerText: String(footerText || ''),
-                quote: it.quote || {}
-            };
             await db.run(
+                "INSERT INTO bulk_send_jobs (id, kind, title, status, total_count, sent_count, failed_count, current_label) VALUES (?, 'QUOTE', ?, 'RUNNING', ?, 0, 0, 'Başlatılıyor...')",
+                [jobId, safeTitle, items.length]
+            );
+
+            insertItemStmt = await db.prepare(
                 `INSERT INTO bulk_send_job_items
                  (job_id, firm_id, firm_name, channel, phone, email, subject, message, pdf_path, file_name, quote_meta, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'PENDING')`,
-                [
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'PENDING')`
+            );
+
+            for (const it of items) {
+                const safeName = String(it.fileName || `Teklif_${yr}_${it.firmName || 'Firma'}.pdf`).replace(/[^\w.-çğıöşüÇĞİÖŞÜ]/g, '_');
+                const metaPayload = {
+                    quoteYear: yr,
+                    introText: String(introText || ''),
+                    footerText: String(footerText || ''),
+                    quote: it.quote || {}
+                };
+                await insertItemStmt.run([
                     jobId,
                     it.firmId || null,
                     String(it.firmName || ''),
@@ -7783,8 +7880,21 @@ app.post('/api/quotes/bulk-queue/start-direct', authenticateToken, async (req, r
                     String(it.message || ''),
                     safeName,
                     JSON.stringify(metaPayload)
-                ]
-            );
+                ]);
+            }
+
+            await insertItemStmt.finalize();
+            insertItemStmt = null;
+            await db.run('COMMIT');
+            txStarted = false;
+        } catch (txErr) {
+            if (insertItemStmt) {
+                try { await insertItemStmt.finalize(); } catch (_) {}
+            }
+            if (txStarted) {
+                try { await db.run('ROLLBACK'); } catch (_) {}
+            }
+            throw txErr;
         }
 
         const job = await getBulkJobWithCounts(jobId);
